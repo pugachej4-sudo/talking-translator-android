@@ -16,6 +16,11 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +36,12 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.TranslatorOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -46,6 +57,13 @@ interface NeuralTts {
     fun load(modelDir: String): Boolean
     fun speak(text: String)
     fun stop()
+    fun release()
+}
+
+/** Офлайн-распознавание речи (реализация WhisperImpl подключается при сборке, если доступна). */
+interface OfflineAsr {
+    fun load(modelDir: String, lang: String): Boolean
+    fun transcribe(samples: FloatArray): String
     fun release()
 }
 
@@ -132,7 +150,7 @@ class MainActivity : Activity() {
         adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, langs.map { it.name })
         setSelection(sel)
         onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { runSetup() }
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { runSetup(); ensureModel(langs[pos]) }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
     }
@@ -234,7 +252,7 @@ class MainActivity : Activity() {
     private fun errText(c: Int) = when (c) {
         7 -> "Не расслышал. Нажмите микрофон и говорите сразу, ближе к телефону."
         6 -> "Не услышал речь. Нажмите микрофон и начните говорить."
-        1, 2 -> "Нет интернета. Для распознавания речи нужен интернет."
+        1, 2 -> "Нет интернета. Для работы без интернета скачайте офлайн-пакеты: ⋮ → ⚙ → Офлайн: состояние и скачивание."
         3 -> "Ошибка записи звука."
         8 -> "Распознаватель занят, повторите."
         9 -> "Нет разрешения на микрофон."
@@ -243,7 +261,7 @@ class MainActivity : Activity() {
     }
 
     private fun listen(side: Int, retry: Boolean = false) {
-        if (listeningSide == side) { rec?.stopListening(); return }
+        if (listeningSide == side) { if (recording) recording = false else rec?.stopListening(); return }
         if (listeningSide != -1) return
         if (!retry) retryLeft = 1
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -252,6 +270,7 @@ class MainActivity : Activity() {
         }
         val a = if (side == 0) src() else dst()
         val b = if (side == 0) dst() else src()
+        if (useOffline()) { listenOffline(side, a, b); return }
         if (prefs.getBoolean("sys", false)) {
             dlgSide = side; dlgA = a; dlgB = b
             val di = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -279,7 +298,13 @@ class MainActivity : Activity() {
                 }
                 override fun onError(code: Int) {
                     idle()
-                    if (code == 1 || code == 2 || code == 9) { botTv.text = errText(code); return }
+                    if (code == 9) { botTv.text = errText(code); return }
+                    if (code != 7 && code != 6 && asr != null && whisperReady()) {
+                        botTv.text = "Переключаюсь на офлайн-распознавание…"
+                        ui.postDelayed({ if (listeningSide == -1) listenOffline(side, a, b) }, 200)
+                        return
+                    }
+                    if (code == 1 || code == 2) { botTv.text = errText(code); return }
                     if ((code == 7 || code == 6) && retryLeft > 0) {
                         retryLeft--
                         botTv.text = "Слушаю…"
@@ -332,16 +357,263 @@ class MainActivity : Activity() {
         else botTv.text = "Речь не распознана. Нажмите микрофон и повторите."
     }
 
+    // ---------------------------------------------------------------- сеть и офлайн-режим
+    private fun hasNet(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val n = cm.activeNetwork ?: return false
+        val c = cm.getNetworkCapabilities(n) ?: return false
+        return c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun useOffline() = prefs.getBoolean("offline_only", false) || !hasNet()
+
+    // --- офлайн-перевод (Google ML Kit) ---
+    private fun mlCode(l: Lang): String? = TranslateLanguage.fromLanguageTag(l.tag.substringBefore('-'))
+
+    private fun translateMl(side: Int, text: String, a: Lang, b: Lang) {
+        val sc = mlCode(a); val tc = mlCode(b)
+        if (sc == null || tc == null) { botTv.text = "Этот язык не поддерживается офлайн-переводом."; return }
+        val t = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(sc).setTargetLanguage(tc).build())
+        t.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener {
+                t.translate(text)
+                    .addOnSuccessListener { res -> show(side, text, res, a, b); speak(res, b) }
+                    .addOnFailureListener { botTv.text = "Ошибка офлайн-перевода: ${it.message}" }
+            }
+            .addOnFailureListener {
+                botTv.text = "Нет языковой модели для офлайн-перевода. Подключитесь к интернету: модели скачаются сами."
+            }
+    }
+
+    private fun ensureModel(l: Lang) {
+        val code = mlCode(l) ?: return
+        if (code == TranslateLanguage.ENGLISH || !hasNet()) return
+        val mm = RemoteModelManager.getInstance()
+        val m = TranslateRemoteModel.Builder(code).build()
+        mm.isModelDownloaded(m).addOnSuccessListener { ok ->
+            if (!ok) {
+                val k = "Офлайн-перевод: ${l.name}"
+                taskStart(k)
+                mm.download(m, DownloadConditions.Builder().build())
+                    .addOnSuccessListener { taskDone(k, "Офлайн-перевод «${l.name}» скачан ✓") }
+                    .addOnFailureListener { taskDone(k, "Не удалось скачать офлайн-перевод «${l.name}». Нужен интернет.") }
+            }
+        }
+    }
+
+    // --- офлайн-распознавание речи (Whisper через sherpa-onnx) ---
+    private val asr: OfflineAsr? by lazy {
+        try { Class.forName("com.talk.translator.WhisperImpl").getDeclaredConstructor().newInstance() as OfflineAsr }
+        catch (e: Throwable) { null }
+    }
+    private val asrLock = Any()
+    private var asrLoaded = ""
+    @Volatile private var recording = false
+
+    class WModel(val id: String, val title: String, val repo: String, val prefix: String, val encMb: Int, val decMb: Int)
+    private val wmodels = listOf(
+        WModel("tiny", "tiny — самая быстрая, качество хуже", "csukuangfj/sherpa-onnx-whisper-tiny", "tiny", 13, 90),
+        WModel("base", "base — быстрая, качество среднее", "csukuangfj/sherpa-onnx-whisper-base", "base", 29, 131),
+        WModel("small", "small — хорошее качество", "csukuangfj/sherpa-onnx-whisper-small", "small", 110, 260),
+        WModel("turbo", "large-v3-turbo — высокое качество, быстрее large-v3", "soniqo/Whisper-Large-v3-Turbo-ONNX", "turbo", 643, 344),
+        WModel("large-v3", "large-v3 — максимальное качество, самая медленная", "csukuangfj/sherpa-onnx-whisper-large-v3", "large-v3", 767, 1010))
+    private fun wmodel(id: String) = wmodels.firstOrNull { it.id == id } ?: wmodels[4]
+    private fun whisperSize() = prefs.getString("whisper", "large-v3") ?: "large-v3"
+    private fun whisperMb(id: String) = wmodel(id).encMb + wmodel(id).decMb
+    private fun whisperDir(size: String) = File(filesDir, "whisper/$size")
+    private fun whisperReady(size: String = whisperSize()) = File(whisperDir(size), ".ok").exists()
+
+    private fun fetchFile(url: String, dest: File, onPct: (Int) -> Unit) {
+        if (dest.exists() && dest.length() > 0) { onPct(100); return }
+        val part = File(dest.path + ".part")
+        var existing = if (part.exists()) part.length() else 0L
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 20000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", "TalkingTranslator")
+        if (existing > 0) c.setRequestProperty("Range", "bytes=$existing-")
+        val code = c.responseCode
+        if (code == 416) { part.renameTo(dest); onPct(100); return }
+        if (code != 200 && code != 206) throw Exception("HTTP $code (${url.substringAfterLast('/')})")
+        if (code == 200) existing = 0L
+        val total = existing + c.contentLengthLong
+        c.inputStream.use { inp ->
+            java.io.FileOutputStream(part, code == 206).use { out ->
+                val buf = ByteArray(1 shl 16); var done = existing; var last = -1
+                while (true) {
+                    val n = inp.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); done += n
+                    if (total > 0) { val pc = (done * 100 / total).toInt(); if (pc != last) { last = pc; onPct(pc) } }
+                }
+            }
+        }
+        part.renameTo(dest)
+        onPct(100)
+    }
+
+    private fun downloadWhisper(size: String = whisperSize()) {
+        val m = wmodel(size)
+        val k = "Распознавание речи офлайн (${m.id})"
+        if (tasks.containsKey(k)) return
+        val need = (m.encMb + m.decMb) * 1048576L * 12 / 10
+        if (filesDir.usableSpace < need) { note("Недостаточно места: нужно около ${need / 1048576} МБ свободно."); return }
+        taskStart(k, 0, 7200000)
+        thread {
+            try {
+                val dir = whisperDir(size); dir.mkdirs(); File(dir, ".ok").delete()
+                val base = "https://huggingface.co/${m.repo}/resolve/main/"
+                val names = listOf("${m.prefix}-encoder.int8.onnx", "${m.prefix}-decoder.int8.onnx", "${m.prefix}-tokens.txt")
+                val tot = (m.encMb + m.decMb + 1).toDouble()
+                val weight = doubleArrayOf(m.encMb / tot, m.decMb / tot, 1 / tot)
+                val start = doubleArrayOf(0.0, weight[0], weight[0] + weight[1])
+                for (idx in names.indices) {
+                    fetchFile(base + names[idx], File(dir, names[idx])) { pc ->
+                        val total = ((start[idx] + pc / 100.0 * weight[idx]) * 100).toInt().coerceIn(0, 99)
+                        runOnUiThread { taskStart(k, total) }
+                    }
+                }
+                File(dir, ".ok").writeText("ok")
+                File(filesDir, "whisper").listFiles()?.filter { it.name != size }?.forEach { it.deleteRecursively() }
+                asrLoaded = ""
+                runOnUiThread { taskDone(k, "Офлайн-распознавание речи (${m.id}) установлено ✓") }
+            } catch (e: Throwable) {
+                runOnUiThread { taskDone(k, "Загрузка прервана: ${e.message}. Нажмите «Скачать недостающее» — она продолжится с того же места.") }
+            }
+        }
+    }
+
+    private fun listenOffline(side: Int, a: Lang, b: Lang) {
+        val engine = asr
+        if (engine == null) { botTv.text = "Офлайн-распознавание недоступно в этой сборке. Нужен интернет."; return }
+        if (!whisperReady()) {
+            botTv.text = "Офлайн-распознавание ещё не скачано. Подключитесь к интернету: ⋮ → ⚙ → Офлайн: состояние и скачивание."
+            return
+        }
+        listeningSide = side
+        (if (side == 0) micBot else micTop).text = "⏹"
+        botTv.text = "Слушаю… (офлайн)"
+        recording = true
+        thread {
+            val sr = 16000
+            val buf = FloatArray(sr * 30)
+            var n = 0; var speech = false; var silentMs = 0
+            var ar: AudioRecord? = null
+            try {
+                val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val r0 = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sr,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sr))
+                ar = r0
+                val chunk = ShortArray(sr / 10)
+                r0.startRecording()
+                while (recording && n + chunk.size <= buf.size) {
+                    val r = r0.read(chunk, 0, chunk.size)
+                    if (r <= 0) continue
+                    var sum = 0.0
+                    for (i in 0 until r) { val f = chunk[i] / 32768f; buf[n + i] = f; sum += (f * f).toDouble() }
+                    n += r
+                    val rms = Math.sqrt(sum / r)
+                    if (rms > 0.012) { speech = true; silentMs = 0 }
+                    else if (speech) { silentMs += 100; if (silentMs >= 1300) break }
+                    else if (n > sr * 8) break
+                }
+            } catch (e: Throwable) {
+                recording = false
+                runOnUiThread { idle(); botTv.text = "Ошибка записи звука: ${e.message}" }
+                return@thread
+            } finally {
+                try { ar?.stop() } catch (e: Throwable) { }
+                try { ar?.release() } catch (e: Throwable) { }
+            }
+            recording = false
+            runOnUiThread { idle(); botTv.text = "Распознаю…" }
+            if (!speech) { runOnUiThread { botTv.text = errText(6) }; return@thread }
+            try {
+                val lang = a.tag.substringBefore('-')
+                val text = synchronized(asrLock) {
+                    val key = whisperSize() + ":" + lang
+                    if (asrLoaded != key) {
+                        if (!engine.load(whisperDir(whisperSize()).absolutePath, lang)) throw Exception("файлы модели не найдены")
+                        asrLoaded = key
+                    }
+                    engine.transcribe(buf.copyOf(n))
+                }
+                runOnUiThread {
+                    if (text.length < 2) botTv.text = "Речь не распознана. Нажмите микрофон и повторите."
+                    else translate(side, text, a, b)
+                }
+            } catch (e: Throwable) {
+                asrLoaded = ""
+                runOnUiThread { botTv.text = "Ошибка офлайн-распознавания: ${e.javaClass.simpleName}: ${e.message}" }
+            }
+        }
+    }
+
+    private fun prepareOffline() {
+        if (!hasNet()) { note("Нужен интернет, чтобы скачать офлайн-пакеты."); return }
+        if (asr != null && !whisperReady()) downloadWhisper()
+        for (l in listOf(src(), dst()).distinct()) {
+            ensureModel(l)
+            val v = selectedVoice(l)
+            if (v != null && neural != null && !voiceReady(v)) downloadVoice(v)
+        }
+    }
+
+    private fun showOffline() {
+        RemoteModelManager.getInstance().getDownloadedModels(TranslateRemoteModel::class.java)
+            .addOnCompleteListener { task ->
+                val codes: Set<String> = if (task.isSuccessful) task.result.map { it.language }.toSet() else emptySet()
+                val sb = StringBuilder()
+                sb.append("Распознавание речи (модель ${whisperSize()}): ")
+                    .append(if (asr == null) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
+                    .append("\n\n")
+                for (l in listOf(src(), dst()).distinct()) {
+                    val code = mlCode(l)
+                    val tr = code == TranslateLanguage.ENGLISH || (code != null && code in codes)
+                    val v = selectedVoice(l)
+                    sb.append(l.name).append(":\n   перевод ").append(if (tr) "✓" else "✗")
+                        .append("   голос ")
+                        .append(if (v == null) "системный" else if (voiceReady(v)) "✓ ${v.title}" else "✗ ${v.title}")
+                        .append("\n")
+                }
+                sb.append("\nСейчас: ").append(
+                    if (prefs.getBoolean("offline_only", false)) "всегда офлайн"
+                    else if (hasNet()) "есть интернет (без сети включится офлайн)" else "нет сети — работает офлайн")
+                AlertDialog.Builder(this).setTitle("Офлайн-режим").setMessage(sb.toString())
+                    .setPositiveButton("Скачать недостающее") { _, _ -> prepareOffline() }
+                    .setNegativeButton("Закрыть", null).show()
+            }
+    }
+
+    private fun showWhisperSize() {
+        val labels = wmodels.map {
+            it.title + " (около " + whisperMb(it.id) + " МБ)" + if (whisperReady(it.id)) "  ✓ скачана" else ""
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Модель офлайн-распознавания")
+            .setSingleChoiceItems(labels, wmodels.indexOfFirst { it.id == whisperSize() }) { d, i ->
+                val id = wmodels[i].id
+                prefs.edit().putString("whisper", id).apply(); d.dismiss(); asrLoaded = ""
+                if (!whisperReady(id) && hasNet() && asr != null) {
+                    if (wmodel(id).encMb > 500)
+                        AlertDialog.Builder(this).setTitle("Большая модель")
+                            .setMessage("Нужно скачать около ${whisperMb(id)} МБ и столько же свободного места. Лучше по Wi-Fi. На телефоне модель может распознавать медленно (до десятков секунд на фразу). Скачать?")
+                            .setPositiveButton("Скачать") { _, _ -> downloadWhisper(id) }
+                            .setNegativeButton("Отмена", null).show()
+                    else downloadWhisper(id)
+                } else note("Выбрана модель: $id")
+            }.setNegativeButton("Закрыть", null).show()
+    }
+
     // ---------------------------------------------------------------- перевод (онлайн: Google → Microsoft Edge)
     private fun translate(side: Int, text: String, a: Lang, b: Lang) {
         botTv.text = "Перевожу…"
+        if (useOffline()) { translateMl(side, text, a, b); return }
         thread {
             var r: String? = try { googleTranslate(text, a, b) } catch (e: Exception) { null }
             if (r.isNullOrBlank()) r = try { edgeTranslate(text, a, b) } catch (e: Exception) { null }
             val res = r
             runOnUiThread {
                 if (!res.isNullOrBlank()) { show(side, text, res, a, b); speak(res, b) }
-                else botTv.text = "Не удалось перевести. Проверьте интернет и повторите."
+                else translateMl(side, text, a, b)
             }
         }
     }
@@ -623,6 +895,9 @@ class MainActivity : Activity() {
         if (!installed(GOOGLE) && ask("g", "Нужно приложение Google",
                 "Для распознавания речи нужно приложение «Google». Открыть Google Play? Останется нажать «Установить».",
                 "Да, открыть") { openPlay(GOOGLE) }) return
+        if (asr != null && !whisperReady() && hasNet() && ask("off", "Офлайн-режим",
+                "Скачать распознавание речи для работы без интернета (модель ${whisperSize()}, около ${whisperMb(whisperSize())} МБ, лучше по Wi-Fi)? Перевод и голоса для выбранных языков скачаются сами.",
+                "Да, скачать") { prepareOffline() }) return
         val neuralOn = prefs.getString("tts", "neural") == "neural" && neural != null
         if (neuralOn) {
             for (l in listOf(src(), dst()).distinct()) {
@@ -814,14 +1089,16 @@ class MainActivity : Activity() {
             menu.add(0, 2, 1, "Озвучка (голоса)")
             menu.add(0, 3, 2, "История")
             menu.add(0, 4, 3, "Избранное")
-            menu.add(0, 5, 4, "Мастер настройки")
+            menu.add(0, 5, 4, "Офлайн: состояние и скачивание")
+            menu.add(0, 6, 5, "Мастер настройки")
             setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> showSettings()
                     2 -> showVoiceDialog()
                     3 -> showHist(false)
                     4 -> showHist(true)
-                    5 -> { wizardSeen.clear(); runSetup() }
+                    5 -> showOffline()
+                    6 -> { wizardSeen.clear(); runSetup() }
                 }
                 true
             }
@@ -835,18 +1112,25 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "Обновить приложение (версия ${BuildConfig.VERSION_CODE})",
             "Озвучка: $tt, голоса",
+            "Офлайн: состояние и скачивание",
+            "Всегда офлайн (без интернета): " + if (prefs.getBoolean("offline_only", false)) "ВКЛ" else "ВЫКЛ",
+            "Модель офлайн-распознавания: ${whisperSize()}",
             "Автообновление при запуске: " + if (auto) "ВКЛ" else "ВЫКЛ",
-            "Распознавание речи: " + if (prefs.getBoolean("sys", false)) "СИСТЕМНОЕ ОКНО (переключить на встроенное)" else "ВСТРОЕННОЕ (переключить на системное окно)",
+            "Распознавание речи онлайн: " + if (prefs.getBoolean("sys", false)) "СИСТЕМНОЕ ОКНО (переключить на встроенное)" else "ВСТРОЕННОЕ (переключить на системное окно)",
             "Мастер настройки (Google, голоса)")
         AlertDialog.Builder(this).setTitle("Настройки").setItems(items) { _, i ->
             when (i) {
                 0 -> checkUpdate(false)
                 1 -> showVoiceDialog()
-                2 -> { prefs.edit().putBoolean("auto", !auto).apply()
+                2 -> showOffline()
+                3 -> { val v = !prefs.getBoolean("offline_only", false); prefs.edit().putBoolean("offline_only", v).apply()
+                       Toast.makeText(this, if (v) "Всегда офлайн: включено" else "Офлайн только без сети", Toast.LENGTH_SHORT).show() }
+                4 -> showWhisperSize()
+                5 -> { prefs.edit().putBoolean("auto", !auto).apply()
                        Toast.makeText(this, if (!auto) "Автообновление включено" else "Автообновление выключено", Toast.LENGTH_SHORT).show() }
-                3 -> { val v = !prefs.getBoolean("sys", false); prefs.edit().putBoolean("sys", v).apply(); failCount = 0
+                6 -> { val v = !prefs.getBoolean("sys", false); prefs.edit().putBoolean("sys", v).apply(); failCount = 0
                        Toast.makeText(this, if (v) "Системное окно голосового ввода" else "Встроенное распознавание", Toast.LENGTH_SHORT).show() }
-                4 -> { wizardSeen.clear(); runSetup() }
+                7 -> { wizardSeen.clear(); runSetup() }
             }
         }.show()
     }
