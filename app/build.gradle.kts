@@ -34,4 +34,5 @@ android {
 }
 dependencies {
     implementation("org.apache.commons:commons-compress:1.21")
+    implementation("com.google.mlkit:translate:17.0.3")
 }
