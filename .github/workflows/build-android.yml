@@ -17,12 +17,13 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Подключить нейросетевую озвучку (sherpa-onnx)
+      - name: Подключить sherpa-onnx (нейроголоса)
         id: sherpa
         continue-on-error: true
         run: |
           set -e
           TAG=$(curl -fsSL https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
+          echo "TAG=$TAG" >> $GITHUB_ENV
           echo "sherpa-onnx: $TAG"
           curl -fsSL -o sherpa.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$TAG/sherpa-onnx-$TAG-android.tar.bz2"
           mkdir sherpa && tar xjf sherpa.tar.bz2 -C sherpa
@@ -34,21 +35,48 @@ jobs:
           curl -fsSL -o app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$TAG/sherpa-onnx/kotlin-api/Tts.kt"
           grep -q "class OfflineTts" app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
 
-      - name: Убрать нейроголоса, если не удалось подключить
+      - name: Подключить офлайн-распознавание речи (Whisper)
+        id: asr
+        if: steps.sherpa.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -e
+          D=app/src/main/java/com/k2fsa/sherpa/onnx
+          for f in OfflineRecognizer.kt OfflineStream.kt FeatureConfig.kt; do
+            curl -fsSL -o $D/$f "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$TAG/sherpa-onnx/kotlin-api/$f"
+          done
+          grep -q "class OfflineRecognizer" $D/OfflineRecognizer.kt
+
+      - name: Убрать всё от sherpa-onnx, если не удалось подключить
         if: steps.sherpa.outcome == 'failure'
         run: |
-          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt
+          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
 
-      - name: Сборка
+      - name: Убрать офлайн-распознавание, если не удалось подключить
+        if: steps.asr.outcome == 'failure'
+        run: |
+          rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt
+          rm -f app/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizer.kt app/src/main/java/com/k2fsa/sherpa/onnx/OfflineStream.kt app/src/main/java/com/k2fsa/sherpa/onnx/FeatureConfig.kt
+
+      - name: Сборка (всё)
         id: build1
         continue-on-error: true
         run: gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
 
-      - name: Сборка без нейроголосов (запасной вариант)
+      - name: Сборка без офлайн-распознавания (запасной вариант 1)
+        id: build2
         if: steps.build1.outcome == 'failure'
+        continue-on-error: true
         run: |
-          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt
+          rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt
+          rm -f app/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizer.kt app/src/main/java/com/k2fsa/sherpa/onnx/OfflineStream.kt app/src/main/java/com/k2fsa/sherpa/onnx/FeatureConfig.kt
+          gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
+
+      - name: Сборка без sherpa-onnx (запасной вариант 2)
+        if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
+        run: |
+          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
           gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
 
