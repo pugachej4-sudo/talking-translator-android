@@ -28,15 +28,17 @@ class PiperImpl : NeuralTts {
         return true
     }
 
-    override fun speak(text: String) {
-        val t = tts ?: return
-        val audio = t.generate(text = text, sid = 0, speed = 1.0f)
+    override fun speak(text: String): Float {
+        val tt = tts ?: return 0f
+        val audio = tt.generate(text = text, sid = 0, speed = 1.0f)
+        if (audio.samples.isEmpty()) return 0f
         play(audio.samples, audio.sampleRate)
+        return audio.samples.size.toFloat() / audio.sampleRate
     }
 
     private fun play(samples: FloatArray, sampleRate: Int) {
         stop()
-        if (samples.isEmpty()) return
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
         val tr = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -45,12 +47,19 @@ class PiperImpl : NeuralTts {
                 .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                 .setSampleRate(sampleRate)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(samples.size * 4)
-            .setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(maxOf(minBuf, sampleRate * 2))
+            .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        tr.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+        tr.setVolume(1.0f)
         track = tr
         tr.play()
+        var off = 0
+        while (off < samples.size) {
+            val n = tr.write(samples, off, minOf(samples.size - off, 4096), AudioTrack.WRITE_BLOCKING)
+            if (n <= 0) break
+            off += n
+        }
+        try { tr.stop() } catch (e: Throwable) { }
     }
 
     override fun stop() {
