@@ -24,8 +24,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
-          echo "sherpa-onnx: $TAG"
+          TAGS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=100" | python3 -c "import sys,json; print(' '.join([r['tag_name'] for r in json.load(sys.stdin) if r['tag_name'].startswith('v1.')][:8]))")
+          echo "кандидаты (версии 1.x со встроенным espeak-ng): $TAGS"
+          TAG=""
+          for T in $TAGS; do
+            if curl -fsSL -r 0-0 -o /dev/null "https://github.com/k2-fsa/sherpa-onnx/releases/download/$T/sherpa-onnx-$T-android.tar.bz2"; then TAG=$T; break; fi
+          done
+          test -n "$TAG"
+          echo "выбрана версия sherpa-onnx: $TAG"
+          mkdir -p app/src/main/assets
+          echo "$TAG" > app/src/main/assets/sherpa.txt
           curl -fsSL -o sherpa.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$TAG/sherpa-onnx-$TAG-android.tar.bz2"
           mkdir sherpa && tar xjf sherpa.tar.bz2 -C sherpa
           SO=$(find sherpa -type d -name arm64-v8a | head -1)
