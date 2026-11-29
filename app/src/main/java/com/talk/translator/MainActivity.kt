@@ -55,7 +55,7 @@ import kotlin.concurrent.thread
 /** Нейросетевая озвучка (реализация PiperImpl подключается при сборке, если доступна). */
 interface NeuralTts {
     fun load(modelDir: String): Boolean
-    fun speak(text: String)
+    fun speak(text: String): Float
     fun stop()
     fun release()
 }
@@ -126,6 +126,7 @@ class MainActivity : Activity() {
     private lateinit var spSrc: Spinner
     private lateinit var spDst: Spinner
     private lateinit var pb: ProgressBar
+    private lateinit var ttsInfo: TextView
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun src() = langs[spSrc.selectedItemPosition]
@@ -196,6 +197,10 @@ class MainActivity : Activity() {
             setPadding(dp(16), 0, dp(16), 0)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
+        ttsInfo = TextView(this).apply {
+            textSize = 12f; setTextColor(Color.GRAY); gravity = Gravity.CENTER; text = ""
+            setPadding(dp(16), 0, dp(16), dp(4))
+        }
         pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -220,7 +225,7 @@ class MainActivity : Activity() {
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(tools); addView(botTv); addView(pb); addView(bar); addView(langRow)
+            addView(tools); addView(botTv); addView(ttsInfo); addView(pb); addView(bar); addView(langRow)
         }
         root.addView(top); root.addView(bottom)
         setContentView(root)
@@ -704,15 +709,43 @@ class MainActivity : Activity() {
 
     private fun note(msg: String) { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
 
-    private fun systemSpeak(text: String, l: Lang) {
+    private fun ttsStatus(msg: String) { runOnUiThread { ttsInfo.text = msg } }
+
+    private fun systemSpeak(text: String, l: Lang): Boolean {
         val t = tts
-        if (t == null || !ttsReady) { note("Системный синтезатор ещё не готов. Подождите секунду и повторите."); return }
+        if (t == null || !ttsReady) return false
         val r = t.setLanguage(Locale.forLanguageTag(l.tag))
-        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-            note("Системный синтезатор не умеет говорить на языке «${l.name}» (нет голоса). Выберите нейросетевой голос: ⋮ → Озвучка.")
-            return
-        }
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) return false
         t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u")
+        ttsStatus("🔊 Системный синтезатор")
+        return true
+    }
+
+    private fun speakNeural(n: NeuralTts, v: Voice, text: String, l: Lang) {
+        ttsStatus("🔊 Нейроголос «${v.title}»: готовлю звук…")
+        thread {
+            try {
+                val sec = synchronized(neuralLock) {
+                    n.stop()
+                    if (loadedModel != v.model) {
+                        if (!n.load(voiceDir(v).absolutePath)) throw Exception("файлы голоса не найдены")
+                        loadedModel = v.model
+                    }
+                    n.speak(text)
+                }
+                if (sec <= 0f) throw Exception("голос вернул пустой звук")
+                ttsStatus("🔊 Нейроголос «${v.title}» (" + String.format("%.1f", sec) + " с)")
+            } catch (e: Throwable) {
+                loadedModel = ""
+                runOnUiThread {
+                    ttsInfo.text = "🔇 Нейроголос не сработал"
+                    AlertDialog.Builder(this).setTitle("Нейроголос не сработал")
+                        .setMessage("${e.javaClass.simpleName}: ${e.message}\n\nПришлите этот текст разработчику. Пробую системный синтезатор.")
+                        .setPositiveButton("OK", null).show()
+                    if (!systemSpeak(text, l)) ttsInfo.text = "🔇 Озвучки нет: нейроголос не сработал, а у системы нет голоса"
+                }
+            }
+        }
     }
 
     private fun speak(text: String, l: Lang) {
@@ -720,38 +753,17 @@ class MainActivity : Activity() {
         val n = neural
         val v = selectedVoice(l)
         val wantNeural = prefs.getString("tts", "neural") == "neural"
-        if (wantNeural && v != null) {
-            if (n == null) {
-                note("Нейроголоса недоступны в этой сборке — использую системный синтезатор.")
-                systemSpeak(text, l); return
-            }
-            if (!voiceReady(v)) {
-                note("Голос «${v.title}» не скачан — использую системный синтезатор. Скачать: ⋮ → Озвучка → Выбрать голос.")
-                systemSpeak(text, l); return
-            }
-            thread {
-                try {
-                    synchronized(neuralLock) {
-                        n.stop()
-                        if (loadedModel != v.model) {
-                            if (!n.load(voiceDir(v).absolutePath)) throw Exception("файлы голоса не найдены")
-                            loadedModel = v.model
-                        }
-                        n.speak(text)
-                    }
-                } catch (e: Throwable) {
-                    loadedModel = ""
-                    runOnUiThread {
-                        AlertDialog.Builder(this).setTitle("Нейроголос не сработал")
-                            .setMessage("${e.javaClass.simpleName}: ${e.message}\n\nПока используется системный синтезатор. Пришлите этот текст разработчику.")
-                            .setPositiveButton("OK", null).show()
-                        systemSpeak(text, l)
-                    }
-                }
-            }
-            return
+        if (wantNeural && n != null && v != null && voiceReady(v)) { speakNeural(n, v, text, l); return }
+        if (systemSpeak(text, l)) return
+        // у системного синтезатора нет голоса для языка — берём нейроголос, если он скачан
+        if (n != null && v != null && voiceReady(v)) { speakNeural(n, v, text, l); return }
+        val why = when {
+            n == null -> "нейроголоса недоступны в этой сборке"
+            v == null -> "для языка «${l.name}» нет нейроголоса, а у системы нет голоса"
+            else -> "голос «${v.title}» не скачан (⋮ → Озвучка → Выбрать голос)"
         }
-        systemSpeak(text, l)
+        ttsStatus("🔇 Нет озвучки: $why")
+        note("Нет озвучки: $why")
     }
 
     private fun downloadVoice(v: Voice, then: (() -> Unit)? = null) {
