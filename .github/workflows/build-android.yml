@@ -17,13 +17,14 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Подключить sherpa-onnx (нейроголоса)
+      - name: Подключить sherpa-onnx (нейроголоса и офлайн-распознавание)
         id: sherpa
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          TAG=$(curl -fsSL https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
-          echo "TAG=$TAG" >> $GITHUB_ENV
+          TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
           echo "sherpa-onnx: $TAG"
           curl -fsSL -o sherpa.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$TAG/sherpa-onnx-$TAG-android.tar.bz2"
           mkdir sherpa && tar xjf sherpa.tar.bz2 -C sherpa
@@ -31,21 +32,14 @@ jobs:
           test -n "$SO"
           mkdir -p app/src/main/jniLibs
           cp -r "$SO" app/src/main/jniLibs/
-          mkdir -p app/src/main/java/com/k2fsa/sherpa/onnx
-          curl -fsSL -o app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$TAG/sherpa-onnx/kotlin-api/Tts.kt"
-          grep -q "class OfflineTts" app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
-
-      - name: Подключить офлайн-распознавание речи (Whisper)
-        id: asr
-        if: steps.sherpa.outcome == 'success'
-        continue-on-error: true
-        run: |
-          set -e
           D=app/src/main/java/com/k2fsa/sherpa/onnx
-          for f in OfflineRecognizer.kt OfflineStream.kt FeatureConfig.kt; do
-            curl -fsSL -o $D/$f "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$TAG/sherpa-onnx/kotlin-api/$f"
-          done
-          grep -q "class OfflineRecognizer" $D/OfflineRecognizer.kt
+          mkdir -p "$D"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/contents/sherpa-onnx/kotlin-api?ref=$TAG" -o list.json
+          jq -r '.[] | select(.name | endswith(".kt")) | .download_url' list.json > urls.txt
+          xargs -n1 curl -fsSL --output-dir "$D" -O < urls.txt
+          ls "$D"
+          grep -q "class OfflineTts" "$D/Tts.kt"
+          grep -q "class OfflineRecognizer" "$D/OfflineRecognizer.kt"
 
       - name: Убрать всё от sherpa-onnx, если не удалось подключить
         if: steps.sherpa.outcome == 'failure'
@@ -53,31 +47,45 @@ jobs:
           rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
 
-      - name: Убрать офлайн-распознавание, если не удалось подключить
-        if: steps.asr.outcome == 'failure'
-        run: |
-          rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt
-          rm -f app/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizer.kt app/src/main/java/com/k2fsa/sherpa/onnx/OfflineStream.kt app/src/main/java/com/k2fsa/sherpa/onnx/FeatureConfig.kt
-
-      - name: Сборка (всё)
+      - name: Сборка (полная)
         id: build1
         continue-on-error: true
-        run: gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
+        shell: bash
+        run: |
+          mkdir -p app/src/main/assets
+          if [ "${{ steps.sherpa.outcome }}" = "success" ]; then echo "full" > app/src/main/assets/variant.txt; else echo "none" > app/src/main/assets/variant.txt; fi
+          gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }} 2>&1 | tee build1.log
+
+      - name: Показать ошибки полной сборки
+        if: steps.build1.outcome == 'failure'
+        run: |
+          { echo '### Ошибки полной сборки'; echo '```'; grep -E "^e: |What went wrong" build1.log | head -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: " build1.log | head -60 || true
 
       - name: Сборка без офлайн-распознавания (запасной вариант 1)
         id: build2
         if: steps.build1.outcome == 'failure'
         continue-on-error: true
+        shell: bash
         run: |
           rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt
-          rm -f app/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizer.kt app/src/main/java/com/k2fsa/sherpa/onnx/OfflineStream.kt app/src/main/java/com/k2fsa/sherpa/onnx/FeatureConfig.kt
-          gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
+          if [ -d app/src/main/java/com/k2fsa/sherpa/onnx ]; then find app/src/main/java/com/k2fsa/sherpa/onnx -name '*.kt' ! -name Tts.kt -delete; fi
+          echo "tts" > app/src/main/assets/variant.txt
+          gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }} 2>&1 | tee build2.log
+
+      - name: Показать ошибки запасного варианта 1
+        if: steps.build2.outcome == 'failure'
+        run: |
+          { echo '### Ошибки запасного варианта 1'; echo '```'; grep -E "^e: |What went wrong" build2.log | head -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: " build2.log | head -60 || true
 
       - name: Сборка без sherpa-onnx (запасной вариант 2)
         if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
+        shell: bash
         run: |
           rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
+          echo "none" > app/src/main/assets/variant.txt
           gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
 
       - name: Переименовать APK
