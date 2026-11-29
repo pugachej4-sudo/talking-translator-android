@@ -568,7 +568,7 @@ class MainActivity : Activity() {
             .addOnCompleteListener { task ->
                 val codes: Set<String> = if (task.isSuccessful) task.result.map { it.language }.toSet() else emptySet()
                 val sb = StringBuilder()
-                sb.append("Сборка: ").append(variantInfo()).append("\n\n")
+                sb.append("Сборка: ").append(variantInfo()).append(" (sherpa-onnx ").append(sherpaInfo()).append(")\n\n")
                 sb.append("Распознавание речи (модель ${whisperSize()}): ")
                     .append(if (asr == null) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
                     .append("\n\n")
@@ -697,6 +697,9 @@ class MainActivity : Activity() {
         }
         tts = if (engine != null) TextToSpeech(this, cb, engine) else TextToSpeech(this, cb)
     }
+
+    private fun sherpaInfo(): String =
+        try { assets.open("sherpa.txt").bufferedReader().readText().trim() } catch (e: Exception) { "нет" }
 
     private fun variantInfo(): String = try {
         when (assets.open("variant.txt").bufferedReader().readText().trim()) {
@@ -831,6 +834,7 @@ class MainActivity : Activity() {
         val mx = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
         val ready = voices.values.flatten().filter { voiceReady(it) }.joinToString { it.title }
         val msg = "Сборка: " + variantInfo() + "\n" +
+            "sherpa-onnx: " + sherpaInfo() + "\n" +
             "Нейроголоса в этой сборке: " + (if (neural != null) "да" else "НЕТ") + "\n" +
             "Тип озвучки: " + (if (prefs.getString("tts", "neural") == "neural") "нейросетевой" else "системный") + "\n" +
             "Скачанные голоса: " + (if (ready.isEmpty()) "нет" else ready) + "\n" +
