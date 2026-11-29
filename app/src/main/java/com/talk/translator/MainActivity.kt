@@ -484,7 +484,7 @@ class MainActivity : Activity() {
 
     private fun listenOffline(side: Int, a: Lang, b: Lang) {
         val engine = asr
-        if (engine == null) { botTv.text = "Офлайн-распознавание недоступно в этой сборке. Нужен интернет."; return }
+        if (engine == null) { botTv.text = "Офлайн-распознавание недоступно: сборка ${variantInfo()}. Нужен интернет."; return }
         if (!whisperReady()) {
             botTv.text = "Офлайн-распознавание ещё не скачано. Подключитесь к интернету: ⋮ → ⚙ → Офлайн: состояние и скачивание."
             return
@@ -563,6 +563,7 @@ class MainActivity : Activity() {
             .addOnCompleteListener { task ->
                 val codes: Set<String> = if (task.isSuccessful) task.result.map { it.language }.toSet() else emptySet()
                 val sb = StringBuilder()
+                sb.append("Сборка: ").append(variantInfo()).append("\n\n")
                 sb.append("Распознавание речи (модель ${whisperSize()}): ")
                     .append(if (asr == null) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
                     .append("\n\n")
@@ -692,6 +693,15 @@ class MainActivity : Activity() {
         tts = if (engine != null) TextToSpeech(this, cb, engine) else TextToSpeech(this, cb)
     }
 
+    private fun variantInfo(): String = try {
+        when (assets.open("variant.txt").bufferedReader().readText().trim()) {
+            "full" -> "полная (нейроголоса + офлайн-распознавание)"
+            "tts" -> "без офлайн-распознавания (только нейроголоса)"
+            "none" -> "без sherpa-onnx (нет ни нейроголосов, ни офлайн-распознавания)"
+            else -> "неизвестно"
+        }
+    } catch (e: Exception) { "неизвестно" }
+
     private fun note(msg: String) { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
 
     private fun systemSpeak(text: String, l: Lang) {
@@ -808,7 +818,8 @@ class MainActivity : Activity() {
         val vol = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
         val mx = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
         val ready = voices.values.flatten().filter { voiceReady(it) }.joinToString { it.title }
-        val msg = "Нейроголоса в этой сборке: " + (if (neural != null) "да" else "НЕТ") + "\n" +
+        val msg = "Сборка: " + variantInfo() + "\n" +
+            "Нейроголоса в этой сборке: " + (if (neural != null) "да" else "НЕТ") + "\n" +
             "Тип озвучки: " + (if (prefs.getString("tts", "neural") == "neural") "нейросетевой" else "системный") + "\n" +
             "Скачанные голоса: " + (if (ready.isEmpty()) "нет" else ready) + "\n" +
             "Системный синтезатор: " + (if (ttsReady) "готов" else "не готов") + (ttsEngine?.let { " ($it)" } ?: " (по умолчанию)") + "\n" +
