@@ -2,7 +2,20 @@ package com.talk.translator
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.app.Dialog
+import android.content.DialogInterface
+import android.content.ServiceConnection
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.IBinder
+import android.os.Message
+import android.os.Messenger
+import android.view.Window
+import android.view.animation.LinearInterpolator
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -62,8 +75,8 @@ interface NeuralTts {
 
 /** Офлайн-распознавание речи (реализация WhisperImpl подключается при сборке, если доступна). */
 interface OfflineAsr {
-    fun load(modelDir: String, lang: String): Boolean
-    fun transcribe(samples: FloatArray): String
+    fun load(modelDir: String, lang: String, maxLoaded: Int): Boolean
+    fun transcribe(samples: FloatArray, lang: String): String
     fun release()
 }
 
@@ -121,8 +134,9 @@ class MainActivity : Activity() {
 
     private lateinit var topTv: TextView
     private lateinit var botTv: TextView
-    private lateinit var micTop: TextView
-    private lateinit var micBot: TextView
+    private lateinit var micTop: MicView
+    private lateinit var micBot: MicView
+    private fun micFor(side: Int) = if (side == 0) micBot else micTop
     private lateinit var spSrc: Spinner
     private lateinit var spDst: Spinner
     private lateinit var pb: ProgressBar
@@ -151,13 +165,19 @@ class MainActivity : Activity() {
         adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, langs.map { it.name })
         setSelection(sel)
         onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { runSetup(); ensureModel(langs[pos]) }
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { runSetup(); ensureModel(langs[pos]); preloadAsr() }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // запись причины вылета (покажем при следующем запуске)
+        val oldHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e)) } catch (x: Throwable) { }
+            oldHandler?.uncaughtException(t, e)
+        }
         val inf = IntentFilter(ACTION_INSTALL)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(installReceiver, inf, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(installReceiver, inf)
@@ -168,7 +188,8 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setBackgroundColor(Color.WHITE) }
 
         // верхняя половина: перевёрнута на 180° для собеседника
-        micTop = circle("🎙", DARK, 64) { listen(1) }
+        val micRes = resources.getIdentifier("mic", "drawable", packageName)
+        micTop = MicView(this, 84, 54, micRes).apply { setOnClickListener { listen(1) } }
         topTv = TextView(this).apply {
             textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; text = "Собеседник…"
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -206,7 +227,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { setMargins(dp(32), 0, dp(32), dp(8)) }
         }
-        micBot = circle("🎙", TEAL, 76) { listen(0) }
+        micBot = MicView(this, 104, 68, micRes).apply { setOnClickListener { listen(0) } }
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER
             addView(circle("🕘", LIGHT, 52) { showHist(false) })
@@ -230,6 +251,19 @@ class MainActivity : Activity() {
         root.addView(top); root.addView(bottom)
         setContentView(root)
         root.post { runSetup(); autoMaintenance() }
+        if (asrOk) {
+            try { bindService(Intent(this, AsrService::class.java), asrConn, Context.BIND_AUTO_CREATE) } catch (e: Throwable) { }
+        }
+        val cf = File(filesDir, "crash.txt")
+        if (cf.exists()) {
+            val txt = try { cf.readText().take(1800) } catch (e: Throwable) { "" }
+            cf.delete()
+            root.post {
+                XD(this).setTitle("Приложение закрылось из-за ошибки")
+                    .setMessage(txt + "\n\nПришлите этот текст разработчику.")
+                    .setPositiveButton("OK", null).show()
+            }
+        }
     }
 
     // ---------------------------------------------------------------- распознавание речи
@@ -268,7 +302,7 @@ class MainActivity : Activity() {
     private fun listen(side: Int, retry: Boolean = false) {
         if (listeningSide == side) { if (recording) recording = false else rec?.stopListening(); return }
         if (listeningSide != -1) return
-        if (!retry) retryLeft = 1
+        if (!retry) { retryLeft = 1; asrNote = "" }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingSide = side
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
@@ -293,9 +327,9 @@ class MainActivity : Activity() {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(p: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(v: Float) {}
+                override fun onRmsChanged(v: Float) { micFor(side).level((v + 2f) / 12f) }
                 override fun onBufferReceived(buf: ByteArray?) {}
-                override fun onEndOfSpeech() {}
+                override fun onEndOfSpeech() { micFor(side).complete { } }
                 override fun onEvent(t: Int, p: Bundle?) {}
                 override fun onPartialResults(p: Bundle?) {
                     val t = p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
@@ -304,7 +338,7 @@ class MainActivity : Activity() {
                 override fun onError(code: Int) {
                     idle()
                     if (code == 9) { botTv.text = errText(code); return }
-                    if (code != 7 && code != 6 && asr != null && whisperReady()) {
+                    if (code != 7 && code != 6 && asrOk && whisperReady()) {
                         botTv.text = "Переключаюсь на офлайн-распознавание…"
                         ui.postDelayed({ if (listeningSide == -1) listenOffline(side, a, b) }, 200)
                         return
@@ -407,25 +441,27 @@ class MainActivity : Activity() {
         }
     }
 
-    // --- офлайн-распознавание речи (Whisper через sherpa-onnx) ---
-    private val asr: OfflineAsr? by lazy {
-        try { Class.forName("com.talk.translator.WhisperImpl").getDeclaredConstructor().newInstance() as OfflineAsr }
-        catch (e: Throwable) { null }
+    // --- офлайн-распознавание речи (Whisper через sherpa-onnx, в ОТДЕЛЬНОМ процессе) ---
+    private val asrOk: Boolean by lazy {
+        try { Class.forName("com.talk.translator.WhisperImpl", false, javaClass.classLoader); true } catch (e: Throwable) { false }
     }
-    private val asrLock = Any()
-    private var asrLoaded = ""
     @Volatile private var recording = false
+    private var asrNote = ""
 
     class WModel(val id: String, val title: String, val repo: String, val prefix: String, val encMb: Int, val decMb: Int)
     private val wmodels = listOf(
         WModel("tiny", "tiny — самая быстрая, качество хуже", "csukuangfj/sherpa-onnx-whisper-tiny", "tiny", 13, 90),
         WModel("base", "base — быстрая, качество среднее", "csukuangfj/sherpa-onnx-whisper-base", "base", 29, 131),
-        WModel("small", "small — хорошее качество", "csukuangfj/sherpa-onnx-whisper-small", "small", 110, 260),
-        WModel("turbo", "large-v3-turbo — высокое качество, быстрее large-v3", "soniqo/Whisper-Large-v3-Turbo-ONNX", "turbo", 643, 344),
-        WModel("large-v3", "large-v3 — максимальное качество, самая медленная", "csukuangfj/sherpa-onnx-whisper-large-v3", "large-v3", 767, 1010))
-    private fun wmodel(id: String) = wmodels.firstOrNull { it.id == id } ?: wmodels[4]
-    private fun whisperSize() = prefs.getString("whisper", "large-v3") ?: "large-v3"
+        WModel("small", "small — хорошее качество, быстро", "csukuangfj/sherpa-onnx-whisper-small", "small", 110, 260),
+        WModel("medium", "medium — очень хорошее качество, медленнее", "csukuangfj/sherpa-onnx-whisper-medium", "medium", 330, 490),
+        WModel("turbo", "large-v3-turbo — высокое качество, долго", "soniqo/Whisper-Large-v3-Turbo-ONNX", "turbo", 643, 344),
+        WModel("large-v3", "large-v3 — максимум качества, очень долго", "csukuangfj/sherpa-onnx-whisper-large-v3", "large-v3", 767, 1010))
+    private fun wmodel(id: String) = wmodels.firstOrNull { it.id == id } ?: wmodels[2]
+    private fun whisperSize() = prefs.getString("whisper", "small") ?: "small"
     private fun whisperMb(id: String) = wmodel(id).encMb + wmodel(id).decMb
+    private fun bigModel(id: String = whisperSize()) = wmodel(id).encMb > 500
+    // у больших моделей язык определяется автоматически: так не нужно перезагружать модель при смене языка
+    private fun asrLang(l: Lang, size: String = whisperSize()) = if (bigModel(size)) "" else l.tag.substringBefore('-')
     private fun whisperDir(size: String) = File(filesDir, "whisper/$size")
     private fun whisperReady(size: String = whisperSize()) = File(whisperDir(size), ".ok").exists()
 
@@ -478,26 +514,93 @@ class MainActivity : Activity() {
                     }
                 }
                 File(dir, ".ok").writeText("ok")
-                File(filesDir, "whisper").listFiles()?.filter { it.name != size }?.forEach { it.deleteRecursively() }
-                asrLoaded = ""
-                runOnUiThread { taskDone(k, "Офлайн-распознавание речи (${m.id}) установлено ✓") }
+                runOnUiThread {
+                    taskDone(k, "Модель распознавания «${m.id}» скачана ✓")
+                    if (size == whisperSize()) preloadAsr()
+                }
             } catch (e: Throwable) {
-                runOnUiThread { taskDone(k, "Загрузка прервана: ${e.message}. Нажмите «Скачать недостающее» — она продолжится с того же места.") }
+                runOnUiThread { taskDone(k, "Загрузка прервана: ${e.message}. Нажмите «Скачать» ещё раз — она продолжится с того же места.") }
             }
         }
     }
 
+    // --- связь с отдельным процессом распознавания (если он упадёт, приложение останется) ---
+    private var asrMessenger: Messenger? = null
+    private var asrReqId = 0
+    private val asrCallbacks = HashMap<Int, (String, String?, Long) -> Unit>()
+    private val loadedKeys = LinkedHashSet<String>()
+
+    private val asrReply = Messenger(object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(m: Message) {
+            val cb = asrCallbacks.remove(m.arg1) ?: return
+            val d = m.data
+            cb(d.getString("text") ?: "", d.getString("err"), d.getLong("ms"))
+        }
+    })
+
+    private val asrConn = object : ServiceConnection {
+        override fun onServiceConnected(n: ComponentName?, b: IBinder?) { asrMessenger = Messenger(b); preloadAsr() }
+        override fun onServiceDisconnected(n: ComponentName?) {
+            asrMessenger = null; loadedKeys.clear()
+            failPendingAsr("Процесс распознавания остановился — вероятно, не хватило памяти. Выберите модель поменьше (small).")
+        }
+    }
+
+    private fun failPendingAsr(msg: String) {
+        val list = ArrayList(asrCallbacks.values); asrCallbacks.clear()
+        list.forEach { it("", msg, 0L) }
+    }
+
+    private fun asrSend(what: Int, data: Bundle, cb: (String, String?, Long) -> Unit) {
+        val m = asrMessenger
+        if (m == null) { cb("", "служба распознавания ещё не запущена, повторите через секунду", 0L); return }
+        val id = ++asrReqId
+        asrCallbacks[id] = cb
+        val msg = Message.obtain(null, what, id, 0)
+        msg.data = data; msg.replyTo = asrReply
+        try { m.send(msg) } catch (e: Exception) { asrCallbacks.remove(id); cb("", e.message ?: "ошибка связи", 0L) }
+    }
+
+    private fun ensureAsr(l: Lang, cb: (String?) -> Unit) {
+        val size = whisperSize()
+        val lang = asrLang(l, size)
+        val key = "$size:$lang"
+        if (loadedKeys.contains(key)) { cb(null); return }
+        val maxN = if (bigModel(size)) 1 else 2
+        val b = Bundle().apply { putString("dir", whisperDir(size).absolutePath); putString("lang", lang); putInt("max", maxN) }
+        asrSend(1, b) { _, err, _ ->
+            if (err == null) {
+                loadedKeys.removeAll { !it.startsWith("$size:") }
+                while (loadedKeys.size >= maxN) loadedKeys.remove(loadedKeys.first())
+                loadedKeys.add(key)
+            }
+            cb(err)
+        }
+    }
+
+    // заранее загружаем модель в память, чтобы первая фраза не ждала загрузки
+    private fun preloadAsr() {
+        if (!asrOk || !whisperReady() || asrMessenger == null) return
+        ensureAsr(src()) { }
+        if (!bigModel()) ensureAsr(dst()) { }
+    }
+
+    private fun releaseAsr() {
+        loadedKeys.clear()
+        if (asrMessenger != null) asrSend(3, Bundle()) { _, _, _ -> }
+    }
+
     private fun listenOffline(side: Int, a: Lang, b: Lang) {
-        val engine = asr
-        if (engine == null) { botTv.text = "Офлайн-распознавание недоступно: сборка ${variantInfo()}. Нужен интернет."; return }
+        if (!asrOk) { botTv.text = "Офлайн-распознавание недоступно: сборка ${variantInfo()}. Нужен интернет."; return }
         if (!whisperReady()) {
-            botTv.text = "Офлайн-распознавание ещё не скачано. Подключитесь к интернету: ⋮ → ⚙ → Офлайн: состояние и скачивание."
+            botTv.text = "Офлайн-распознавание ещё не скачано. Подключитесь к интернету: ⋮ → ⚙ → Модель офлайн-распознавания."
             return
         }
         listeningSide = side
-        (if (side == 0) micBot else micTop).text = "⏹"
+        micFor(side).text = "⏹"
         botTv.text = "Слушаю… (офлайн)"
         recording = true
+        ensureAsr(a) { }   // пока вы говорите, модель уже загружается
         thread {
             val sr = 16000
             val buf = FloatArray(sr * 30)
@@ -517,9 +620,12 @@ class MainActivity : Activity() {
                     for (i in 0 until r) { val f = chunk[i] / 32768f; buf[n + i] = f; sum += (f * f).toDouble() }
                     n += r
                     val rms = Math.sqrt(sum / r)
+                    val lvl = (rms * 8).toFloat()
+                    runOnUiThread { micFor(side).level(lvl) }
                     if (rms > 0.012) { speech = true; silentMs = 0 }
-                    else if (speech) { silentMs += 100; if (silentMs >= 1300) break }
+                    else if (speech) { silentMs += 100; if (silentMs >= 1000) break }
                     else if (n > sr * 8) break
+                    if (n > sr * 12) break
                 }
             } catch (e: Throwable) {
                 recording = false
@@ -530,32 +636,40 @@ class MainActivity : Activity() {
                 try { ar?.release() } catch (e: Throwable) { }
             }
             recording = false
-            runOnUiThread { idle(); botTv.text = "Распознаю…" }
-            if (!speech) { runOnUiThread { botTv.text = errText(6) }; return@thread }
+            if (!speech) { runOnUiThread { idle(); botTv.text = errText(6) }; return@thread }
+            val f = File(cacheDir, "asr_in.f32")
             try {
-                val lang = a.tag.substringBefore('-')
-                val text = synchronized(asrLock) {
-                    val key = whisperSize() + ":" + lang
-                    if (asrLoaded != key) {
-                        if (!engine.load(whisperDir(whisperSize()).absolutePath, lang)) throw Exception("файлы модели не найдены")
-                        asrLoaded = key
-                    }
-                    engine.transcribe(buf.copyOf(n))
-                }
-                runOnUiThread {
-                    if (text.length < 2) botTv.text = "Речь не распознана. Нажмите микрофон и повторите."
-                    else translate(side, text, a, b)
-                }
+                val bb = java.nio.ByteBuffer.allocate(n * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                bb.asFloatBuffer().put(buf, 0, n)
+                f.writeBytes(bb.array())
             } catch (e: Throwable) {
-                asrLoaded = ""
-                runOnUiThread { botTv.text = "Ошибка офлайн-распознавания: ${e.javaClass.simpleName}: ${e.message}" }
+                runOnUiThread { idle(); botTv.text = "Ошибка записи файла: ${e.message}" }
+                return@thread
+            }
+            runOnUiThread {
+                // кольцо дорисовывается — и сразу начинается распознавание и перевод
+                micFor(side).complete {
+                    idle()
+                    botTv.text = "Распознаю…"
+                    ensureAsr(a) { err ->
+                        if (err != null) { botTv.text = "Ошибка загрузки модели: $err"; return@ensureAsr }
+                        val bd = Bundle().apply { putString("path", f.absolutePath); putString("lang", asrLang(a)) }
+                        asrSend(2, bd) { text, err2, ms ->
+                            if (err2 != null) { botTv.text = "Ошибка офлайн-распознавания: $err2"; return@asrSend }
+                            val t = text.trim()
+                            if (t.length < 2) { botTv.text = "Речь не распознана. Нажмите микрофон и повторите."; return@asrSend }
+                            asrNote = "⏱ распознавание " + String.format("%.1f", ms / 1000.0) + " с"
+                            translate(side, t, a, b)
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun prepareOffline() {
         if (!hasNet()) { note("Нужен интернет, чтобы скачать офлайн-пакеты."); return }
-        if (asr != null && !whisperReady()) downloadWhisper()
+        if (asrOk && !whisperReady()) downloadWhisper()
         for (l in listOf(src(), dst()).distinct()) {
             ensureModel(l)
             val v = selectedVoice(l)
@@ -570,7 +684,7 @@ class MainActivity : Activity() {
                 val sb = StringBuilder()
                 sb.append("Сборка: ").append(variantInfo()).append(" (sherpa-onnx ").append(sherpaInfo()).append(")\n\n")
                 sb.append("Распознавание речи (модель ${whisperSize()}): ")
-                    .append(if (asr == null) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
+                    .append(if (!asrOk) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
                     .append("\n\n")
                 for (l in listOf(src(), dst()).distinct()) {
                     val code = mlCode(l)
@@ -584,29 +698,66 @@ class MainActivity : Activity() {
                 sb.append("\nСейчас: ").append(
                     if (prefs.getBoolean("offline_only", false)) "всегда офлайн"
                     else if (hasNet()) "есть интернет (без сети включится офлайн)" else "нет сети — работает офлайн")
-                AlertDialog.Builder(this).setTitle("Офлайн-режим").setMessage(sb.toString())
+                XD(this).setTitle("Офлайн-режим").setMessage(sb.toString())
                     .setPositiveButton("Скачать недостающее") { _, _ -> prepareOffline() }
-                    .setNegativeButton("Закрыть", null).show()
+                    .show()
             }
     }
 
     private fun showWhisperSize() {
-        val labels = wmodels.map {
-            it.title + " (около " + whisperMb(it.id) + " МБ)" + if (whisperReady(it.id)) "  ✓ скачана" else ""
-        }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Модель офлайн-распознавания")
-            .setSingleChoiceItems(labels, wmodels.indexOfFirst { it.id == whisperSize() }) { d, i ->
-                val id = wmodels[i].id
-                prefs.edit().putString("whisper", id).apply(); d.dismiss(); asrLoaded = ""
-                if (!whisperReady(id) && hasNet() && asr != null) {
-                    if (wmodel(id).encMb > 500)
-                        AlertDialog.Builder(this).setTitle("Большая модель")
-                            .setMessage("Нужно скачать около ${whisperMb(id)} МБ и столько же свободного места. Лучше по Wi-Fi. На телефоне модель может распознавать медленно (до десятков секунд на фразу). Скачать?")
-                            .setPositiveButton("Скачать") { _, _ -> downloadWhisper(id) }
-                            .setNegativeButton("Отмена", null).show()
-                    else downloadWhisper(id)
-                } else note("Выбрана модель: $id")
-            }.setNegativeButton("Закрыть", null).show()
+        val boxes = ArrayList<CheckBox>()
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(2), dp(14), dp(8)) }
+        var dlg: Dialog? = null
+        fun label(m: WModel): String {
+            val st = if (whisperReady(m.id)) "✓ скачана" else "не скачана"
+            val use = if (m.id == whisperSize()) "   ▶ используется" else ""
+            return m.title + "\nоколо " + whisperMb(m.id) + " МБ · " + st + use
+        }
+        fun refresh() { wmodels.forEachIndexed { i, m -> boxes[i].text = label(m) } }
+        for (m in wmodels) {
+            val cb = CheckBox(this).apply { textSize = 14f; setPadding(dp(4), dp(8), dp(4), dp(8)) }
+            boxes.add(cb); col.addView(cb)
+        }
+        refresh()
+        fun selected() = wmodels.filterIndexed { i, _ -> boxes[i].isChecked }
+        fun btn(t: String, bg: Int, onClick: () -> Unit) = Button(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 13f; isAllCaps = false
+            background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(22).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { setMargins(dp(3), dp(10), dp(3), 0) }
+            setOnClickListener { onClick() }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(btn("Скачать", TEAL) {
+                val sel = selected()
+                if (sel.isEmpty()) { note("Отметьте модели галочками"); return@btn }
+                if (!hasNet()) { note("Нужен интернет, чтобы скачать модель."); return@btn }
+                val todo = sel.filter { !whisperReady(it.id) }
+                if (todo.isEmpty()) { note("Выбранные модели уже скачаны."); return@btn }
+                dlg?.dismiss()
+                todo.forEach { downloadWhisper(it.id) }
+            })
+            addView(btn("Использовать", DARK) {
+                val sel = selected()
+                if (sel.size != 1) { note("Отметьте ровно одну модель."); return@btn }
+                val m = sel[0]
+                if (!whisperReady(m.id)) { note("Сначала скачайте модель «${m.id}»."); return@btn }
+                prefs.edit().putString("whisper", m.id).apply()
+                releaseAsr(); refresh(); preloadAsr()
+                note("Используется модель: ${m.id}")
+            })
+            addView(btn("Удалить", Color.parseColor("#C62828")) {
+                val sel = selected().filter { whisperDir(it.id).exists() }
+                if (sel.isEmpty()) { note("Нечего удалять."); return@btn }
+                releaseAsr()
+                thread {
+                    sel.forEach { whisperDir(it.id).deleteRecursively() }
+                    runOnUiThread { refresh(); note("Удалено: " + sel.joinToString { it.id }) }
+                }
+            })
+        }
+        col.addView(row)
+        dlg = XD(this).setTitle("Модель офлайн-распознавания").setView(ScrollView(this).apply { addView(col) }).show()
     }
 
     // ---------------------------------------------------------------- перевод (онлайн: Google → Microsoft Edge)
@@ -712,7 +863,7 @@ class MainActivity : Activity() {
 
     private fun note(msg: String) { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
 
-    private fun ttsStatus(msg: String) { runOnUiThread { ttsInfo.text = msg } }
+    private fun ttsStatus(msg: String) { runOnUiThread { ttsInfo.text = (if (asrNote.isNotEmpty()) "$asrNote · " else "") + msg } }
 
     private fun systemSpeak(text: String, l: Lang): Boolean {
         val t = tts
@@ -742,7 +893,7 @@ class MainActivity : Activity() {
                 loadedModel = ""
                 runOnUiThread {
                     ttsInfo.text = "🔇 Нейроголос не сработал"
-                    AlertDialog.Builder(this).setTitle("Нейроголос не сработал")
+                    XD(this).setTitle("Нейроголос не сработал")
                         .setMessage("${e.javaClass.simpleName}: ${e.message}\n\nПришлите этот текст разработчику. Пробую системный синтезатор.")
                         .setPositiveButton("OK", null).show()
                     if (!systemSpeak(text, l)) ttsInfo.text = "🔇 Озвучки нет: нейроголос не сработал, а у системы нет голоса"
@@ -840,7 +991,7 @@ class MainActivity : Activity() {
             "Скачанные голоса: " + (if (ready.isEmpty()) "нет" else ready) + "\n" +
             "Системный синтезатор: " + (if (ttsReady) "готов" else "не готов") + (ttsEngine?.let { " ($it)" } ?: " (по умолчанию)") + "\n" +
             "Громкость мультимедиа: $vol из $mx" + (if (vol == 0) " — ВЫКЛЮЧЕНА!" else "")
-        AlertDialog.Builder(this).setTitle("Проверка озвучки").setMessage(msg).setPositiveButton("OK", null).show()
+        XD(this).setTitle("Проверка озвучки").setMessage(msg).setPositiveButton("OK", null).show()
     }
 
     private fun showVoiceDialog() {
@@ -850,7 +1001,7 @@ class MainActivity : Activity() {
             "Выбрать голос…",
             "Прослушать текущий голос",
             "Проверка озвучки (диагностика)")
-        AlertDialog.Builder(this)
+        XD(this)
             .setTitle("Озвучка" + if (neural == null) " (нейроголоса недоступны в этой сборке)" else "")
             .setItems(items) { _, i ->
                 when (i) {
@@ -867,7 +1018,7 @@ class MainActivity : Activity() {
     private fun pickVoiceLang() {
         val ls = langs.filter { voices.containsKey(it.tag.substringBefore('-')) }
         val labels = ls.map { it.name + " — " + (selectedVoice(it)?.title ?: "") }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Язык озвучки").setItems(labels) { _, i -> showVoices(ls[i]) }.show()
+        XD(this).setTitle("Язык озвучки").setItems(labels) { _, i -> showVoices(ls[i]) }.show()
     }
 
     private fun showVoices(l: Lang) {
@@ -875,13 +1026,13 @@ class MainActivity : Activity() {
         val list = voices[key] ?: return
         val cur = list.indexOf(selectedVoice(l))
         val labels = list.map { it.title + if (voiceReady(it)) "   ✓ скачан" else "   — скачать (~70 МБ)" }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Голос: ${l.name}")
+        XD(this).setTitle("Голос: ${l.name}")
             .setSingleChoiceItems(labels, cur) { d, i ->
                 val v = list[i]
                 prefs.edit().putString("voice_$key", v.id).putString("tts", "neural").apply()
                 d.dismiss()
                 if (voiceReady(v)) sample(l) else downloadVoice(v) { sample(l) }
-            }.setNegativeButton("Закрыть", null).show()
+            }.show()
     }
 
     // ---------------------------------------------------------------- мастер настройки
@@ -903,12 +1054,14 @@ class MainActivity : Activity() {
         if (dialogOpen) return true
         if (!wizardSeen.add(key)) return false
         dialogOpen = true
-        AlertDialog.Builder(this).setTitle(title).setMessage(msg).setCancelable(false)
+        var answered = false
+        XD(this).setTitle(title).setMessage(msg)
             .setPositiveButton(yes) { _, _ ->
-                dialogOpen = false; resumeWizard = true
+                answered = true; dialogOpen = false; resumeWizard = true
                 try { action() } catch (e: Exception) { resumeWizard = false; runSetup() }
             }
-            .setNegativeButton("Позже") { _, _ -> dialogOpen = false; runSetup() }
+            .setNegativeButton("Позже") { _, _ -> }
+            .setOnDismissListener { if (!answered) { dialogOpen = false; runSetup() } }
             .show()
         return true
     }
@@ -922,7 +1075,7 @@ class MainActivity : Activity() {
         if (!installed(GOOGLE) && ask("g", "Нужно приложение Google",
                 "Для распознавания речи нужно приложение «Google». Открыть Google Play? Останется нажать «Установить».",
                 "Да, открыть") { openPlay(GOOGLE) }) return
-        if (asr != null && !whisperReady() && hasNet() && ask("off", "Офлайн-режим",
+        if (asrOk && !whisperReady() && hasNet() && ask("off", "Офлайн-режим",
                 "Скачать распознавание речи для работы без интернета (модель ${whisperSize()}, около ${whisperMb(whisperSize())} МБ, лучше по Wi-Fi)? Перевод и голоса для выбранных языков скачаются сами.",
                 "Да, скачать") { prepareOffline() }) return
         val neuralOn = prefs.getString("tts", "neural") == "neural" && neural != null
@@ -1051,7 +1204,7 @@ class MainActivity : Activity() {
     }
 
     private fun askUpdate(remote: Int, url: String) {
-        AlertDialog.Builder(this).setTitle("Доступно обновление")
+        XD(this).setTitle("Доступно обновление")
             .setMessage("Новая версия $remote (у вас ${BuildConfig.VERSION_CODE}). Скачать и установить?")
             .setPositiveButton("Да, обновить") { _, _ -> downloadApk(url) }
             .setNegativeButton("Позже", null).show()
@@ -1111,26 +1264,18 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- меню, настройки, история
     private fun menu(anchor: View) {
-        PopupMenu(this, anchor).apply {
-            menu.add(0, 1, 0, "⚙ Настройки и обновления")
-            menu.add(0, 2, 1, "Озвучка (голоса)")
-            menu.add(0, 3, 2, "История")
-            menu.add(0, 4, 3, "Избранное")
-            menu.add(0, 5, 4, "Офлайн: состояние и скачивание")
-            menu.add(0, 6, 5, "Мастер настройки")
-            setOnMenuItemClickListener {
-                when (it.itemId) {
-                    1 -> showSettings()
-                    2 -> showVoiceDialog()
-                    3 -> showHist(false)
-                    4 -> showHist(true)
-                    5 -> showOffline()
-                    6 -> { wizardSeen.clear(); runSetup() }
-                }
-                true
+        val items = arrayOf("⚙ Настройки и обновления", "Озвучка (голоса)", "История", "Избранное",
+            "Офлайн: состояние и скачивание", "Мастер настройки")
+        XD(this).setTitle("Меню").setItems(items) { _, i ->
+            when (i) {
+                0 -> showSettings()
+                1 -> showVoiceDialog()
+                2 -> showHist(false)
+                3 -> showHist(true)
+                4 -> showOffline()
+                5 -> { wizardSeen.clear(); runSetup() }
             }
-            show()
-        }
+        }.show()
     }
 
     private fun showSettings() {
@@ -1145,7 +1290,7 @@ class MainActivity : Activity() {
             "Автообновление при запуске: " + if (auto) "ВКЛ" else "ВЫКЛ",
             "Распознавание речи онлайн: " + if (prefs.getBoolean("sys", false)) "СИСТЕМНОЕ ОКНО (переключить на встроенное)" else "ВСТРОЕННОЕ (переключить на системное окно)",
             "Мастер настройки (Google, голоса)")
-        AlertDialog.Builder(this).setTitle("Настройки").setItems(items) { _, i ->
+        XD(this).setTitle("Настройки").setItems(items) { _, i ->
             when (i) {
                 0 -> checkUpdate(false)
                 1 -> showVoiceDialog()
@@ -1179,7 +1324,7 @@ class MainActivity : Activity() {
         val items = loadHist().filter { !onlyFav || it.optBoolean("fav") }
         if (items.isEmpty()) { Toast.makeText(this, "Пусто", Toast.LENGTH_SHORT).show(); return }
         val labels = items.map { (if (it.optBoolean("fav")) "★ " else "") + it.getString("time") + "\n" + it.getString("text") + "  →  " + it.getString("tr") }
-        AlertDialog.Builder(this).setTitle(if (onlyFav) "Избранное" else "История")
+        XD(this).setTitle(if (onlyFav) "Избранное" else "История")
             .setItems(labels.toTypedArray()) { _, i ->
                 val h = items[i]
                 spSrc.setSelection(langs.indexOfFirst { it.name == h.getString("src") })
@@ -1203,7 +1348,179 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         try { unregisterReceiver(installReceiver) } catch (e: Exception) { }
         try { neural?.release() } catch (e: Throwable) { }
+        try { unbindService(asrConn) } catch (e: Throwable) { }
         rec?.destroy(); tts?.shutdown()
         super.onDestroy()
     }
+}
+
+
+/** Окно с крестиком ✕ в правом верхнем углу (замена AlertDialog). */
+class XD(private val ctx: Activity) {
+    private var title = ""
+    private var message: CharSequence? = null
+    private var items: Array<String>? = null
+    private var itemClick: ((DialogInterface, Int) -> Unit)? = null
+    private var checked = -1
+    private var pos: Pair<String, ((DialogInterface, Int) -> Unit)?>? = null
+    private var neg: Pair<String, ((DialogInterface, Int) -> Unit)?>? = null
+    private var body: View? = null
+    private var onDismiss: (() -> Unit)? = null
+
+    fun setTitle(t: CharSequence) = apply { title = t.toString() }
+    fun setMessage(m: CharSequence) = apply { message = m }
+    fun setCancelable(b: Boolean) = apply { }
+    fun setView(v: View) = apply { body = v }
+    fun setItems(arr: Array<String>, l: (DialogInterface, Int) -> Unit) = apply { items = arr; itemClick = l; checked = -1 }
+    fun setSingleChoiceItems(arr: Array<String>, c: Int, l: (DialogInterface, Int) -> Unit) = apply { items = arr; itemClick = l; checked = maxOf(c, 0) }
+    fun setPositiveButton(t: String, l: ((DialogInterface, Int) -> Unit)?) = apply { pos = Pair(t, l) }
+    fun setNegativeButton(t: String, l: ((DialogInterface, Int) -> Unit)?) = apply { neg = Pair(t, l) }
+    fun setOnDismissListener(l: () -> Unit) = apply { onDismiss = l }
+
+    fun show(): Dialog {
+        val d = Dialog(ctx)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val dens = ctx.resources.displayMetrics.density
+        fun dp(v: Int) = (v * dens).toInt()
+        val its = items
+        val single = checked >= 0
+        val tall = (its != null && its.size > 5) || (message?.length ?: 0) > 260 || body != null
+        val bodyLp = if (tall) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        else LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(16).toFloat() }
+        }
+        val head = LinearLayout(ctx).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(6), dp(6), dp(2))
+            addView(TextView(ctx).apply {
+                text = title; textSize = 18f; setTextColor(Color.BLACK); typeface = android.graphics.Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(ctx).apply {
+                text = "✕"; textSize = 26f; setTextColor(Color.DKGRAY)
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+                setOnClickListener { d.dismiss() }
+            })
+        }
+        root.addView(head)
+        val m = message
+        if (m != null) {
+            root.addView(ScrollView(ctx).apply {
+                addView(TextView(ctx).apply { text = m; textSize = 15f; setTextColor(Color.BLACK); setPadding(dp(20), dp(8), dp(20), dp(12)) })
+            }, bodyLp)
+        }
+        if (its != null) {
+            val lv = ListView(ctx)
+            lv.adapter = ArrayAdapter(ctx, if (single) android.R.layout.simple_list_item_single_choice else android.R.layout.simple_list_item_1, its)
+            if (single) { lv.choiceMode = ListView.CHOICE_MODE_SINGLE; lv.setItemChecked(checked, true) }
+            lv.setOnItemClickListener { _, _, i, _ ->
+                itemClick?.invoke(d, i)
+                if (!single) d.dismiss()
+            }
+            root.addView(lv, bodyLp)
+        }
+        body?.let { root.addView(it, bodyLp) }
+        if (pos != null || neg != null) {
+            val row = LinearLayout(ctx).apply { gravity = Gravity.END; setPadding(dp(8), dp(4), dp(12), dp(10)) }
+            fun btn(t: String, onClick: () -> Unit) = TextView(ctx).apply {
+                text = t; textSize = 15f; setTextColor(Color.parseColor("#009688")); typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setPadding(dp(16), dp(10), dp(16), dp(10)); setOnClickListener { onClick() }
+            }
+            neg?.let { n -> row.addView(btn(n.first) { n.second?.invoke(d, -2); d.dismiss() }) }
+            pos?.let { p -> row.addView(btn(p.first) { p.second?.invoke(d, -1); d.dismiss() }) }
+            root.addView(row)
+        }
+        d.setContentView(root)
+        d.setOnDismissListener { onDismiss?.invoke() }
+        d.show()
+        val dm = ctx.resources.displayMetrics
+        d.window?.setLayout((dm.widthPixels * 0.92).toInt(),
+            if (tall) (dm.heightPixels * 0.8).toInt() else ViewGroup.LayoutParams.WRAP_CONTENT)
+        d.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        return d
+    }
+}
+
+/** Кольцо вокруг микрофона: рисуется зелёная дуга, пока идёт запись; пульсирует от громкости голоса. */
+class RingView(ctx: Context) : View(ctx) {
+    private val d = ctx.resources.displayMetrics.density
+    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 5 * d; color = Color.parseColor("#33009688")
+    }
+    private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 6 * d; color = Color.parseColor("#00C853"); strokeCap = Paint.Cap.ROUND
+    }
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 3 * d; color = Color.parseColor("#6600C853")
+    }
+    private var active = false
+    private var progress = 0f
+    private var level = 0f
+    private var anim: ValueAnimator? = null
+
+    fun begin(durationMs: Long) {
+        anim?.cancel()
+        active = true; progress = 0f; level = 0f
+        anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs; interpolator = LinearInterpolator()
+            addUpdateListener { progress = it.animatedValue as Float; invalidate() }
+            start()
+        }
+        invalidate()
+    }
+
+    fun complete(onDone: () -> Unit) {
+        if (!active) { onDone(); return }
+        val from = progress
+        anim?.cancel()
+        anim = ValueAnimator.ofFloat(from, 1f).apply {
+            duration = 250
+            addUpdateListener { progress = it.animatedValue as Float; invalidate() }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) { onDone() }
+            })
+            start()
+        }
+    }
+
+    fun end() { anim?.cancel(); anim = null; active = false; progress = 0f; level = 0f; invalidate() }
+
+    fun setLevel(l: Float) { level = l.coerceIn(0f, 1f); invalidate() }
+
+    override fun onDraw(c: Canvas) {
+        if (!active) return
+        val w = width.toFloat(); val h = height.toFloat()
+        val r = minOf(w, h) / 2f - 8 * d
+        if (r <= 0f) return
+        c.drawCircle(w / 2, h / 2, r, track)
+        c.drawCircle(w / 2, h / 2, r + 2 * d + level * 6 * d, glow)
+        c.drawArc(RectF(w / 2 - r, h / 2 - r, w / 2 + r, h / 2 + r), -90f, 360f * progress, false, arc)
+    }
+}
+
+/** Кнопка-микрофон: картинка + кольцо визуализации. Совместима с присвоением text = "⏹" / "🎙". */
+class MicView(ctx: Context, sizeDp: Int, imgDp: Int, imgRes: Int) : FrameLayout(ctx) {
+    private val dens = ctx.resources.displayMetrics.density
+    private val ring = RingView(ctx)
+    var text: CharSequence = "🎙"
+        set(v) { field = v; if (v.toString() == "⏹") ring.begin(12000) else ring.end() }
+
+    init {
+        val s = (sizeDp * dens).toInt()
+        layoutParams = LinearLayout.LayoutParams(s, s).apply { val m = (8 * dens).toInt(); setMargins(m, m, m, m) }
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((2 * dens).toInt(), Color.parseColor("#B2DFDB"))
+        }
+        addView(ring, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val isz = (imgDp * dens).toInt()
+        val iv: View = if (imgRes != 0) ImageView(ctx).apply {
+            setImageResource(imgRes); scaleType = ImageView.ScaleType.FIT_CENTER
+        } else TextView(ctx).apply { setText("🎙"); textSize = 28f; gravity = Gravity.CENTER }
+        addView(iv, FrameLayout.LayoutParams(isz, isz, Gravity.CENTER))
+    }
+
+    fun level(l: Float) = ring.setLevel(l)
+    fun complete(onDone: () -> Unit) = ring.complete(onDone)
 }

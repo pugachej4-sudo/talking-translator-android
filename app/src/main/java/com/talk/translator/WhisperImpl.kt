@@ -6,15 +6,27 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import java.io.File
 
-/** Офлайн-распознавание речи Whisper через sherpa-onnx. Подключается только если сборка скачала sherpa-onnx. */
+/**
+ * Офлайн-распознавание речи Whisper через sherpa-onnx.
+ * Работает в отдельном процессе (AsrService) и держит в памяти до maxLoaded распознавателей.
+ * lang = "" — язык определяется автоматически (для больших моделей, чтобы не перезагружать модель).
+ */
 class WhisperImpl : OfflineAsr {
-    private var rec: OfflineRecognizer? = null
+    private val recs = LinkedHashMap<String, OfflineRecognizer>()
+    private var loadedDir = ""
 
-    override fun load(modelDir: String, lang: String): Boolean {
+    override fun load(modelDir: String, lang: String, maxLoaded: Int): Boolean {
+        if (loadedDir != modelDir) { releaseAll(); loadedDir = modelDir }
+        if (recs.containsKey(lang)) return true
         val d = File(modelDir)
         val enc = d.walkTopDown().firstOrNull { it.isFile && it.name.endsWith("encoder.int8.onnx") } ?: return false
         val dec = d.walkTopDown().firstOrNull { it.isFile && it.name.endsWith("decoder.int8.onnx") } ?: return false
         val tok = d.walkTopDown().firstOrNull { it.isFile && it.name.endsWith("tokens.txt") } ?: return false
+        if (enc.length() < 1_000_000L || dec.length() < 1_000_000L || tok.length() < 100L) return false
+        while (recs.size >= maxOf(1, maxLoaded)) {
+            val k = recs.keys.first()
+            try { recs.remove(k)?.release() } catch (e: Throwable) { }
+        }
         val whisper = OfflineWhisperModelConfig(
             encoder = enc.absolutePath,
             decoder = dec.absolutePath,
@@ -28,13 +40,12 @@ class WhisperImpl : OfflineAsr {
             debug = false,
             provider = "cpu"
         )
-        try { rec?.release() } catch (e: Throwable) { }
-        rec = OfflineRecognizer(assetManager = null, config = OfflineRecognizerConfig(modelConfig = mc))
+        recs[lang] = OfflineRecognizer(assetManager = null, config = OfflineRecognizerConfig(modelConfig = mc))
         return true
     }
 
-    override fun transcribe(samples: FloatArray): String {
-        val r = rec ?: return ""
+    override fun transcribe(samples: FloatArray, lang: String): String {
+        val r = recs[lang] ?: return ""
         val s = r.createStream()
         try {
             s.acceptWaveform(samples, 16000)
@@ -45,8 +56,10 @@ class WhisperImpl : OfflineAsr {
         }
     }
 
-    override fun release() {
-        try { rec?.release() } catch (e: Throwable) { }
-        rec = null
+    private fun releaseAll() {
+        for (r in recs.values) { try { r.release() } catch (e: Throwable) { } }
+        recs.clear()
     }
+
+    override fun release() { releaseAll(); loadedDir = "" }
 }
