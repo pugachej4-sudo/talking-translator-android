@@ -17,6 +17,10 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Картинка микрофона
+        run: |
+          if [ -f mic.png ]; then mkdir -p app/src/main/res/drawable-nodpi && cp mic.png app/src/main/res/drawable-nodpi/mic.png && echo "картинка микрофона подключена"; else echo "mic.png не найден — будет значок по умолчанию"; fi
+
       - name: Подключить sherpa-onnx (нейроголоса и офлайн-распознавание)
         id: sherpa
         continue-on-error: true
