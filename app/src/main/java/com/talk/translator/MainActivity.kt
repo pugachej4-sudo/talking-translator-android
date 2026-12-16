@@ -3,6 +3,10 @@ package com.talk.translator
 import android.Manifest
 import android.app.Activity
 import android.animation.Animator
+import com.google.android.gms.tasks.Tasks
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Dialog
@@ -71,6 +75,10 @@ interface NeuralTts {
     fun speak(text: String): Float
     fun stop()
     fun release()
+    /** Синтез без воспроизведения (для непрерывного перевода): звук, скорость 1.0 — обычная. */
+    fun synth(text: String, speed: Float): FloatArray = FloatArray(0)
+    fun sampleRate(): Int = 22050
+    fun playSamples(samples: FloatArray) { }
 }
 
 /** Офлайн-распознавание речи (реализация WhisperImpl подключается при сборке, если доступна). */
@@ -161,11 +169,18 @@ class MainActivity : Activity() {
 
     private fun spacer() = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
 
-    private fun makeSpinner(sel: Int) = Spinner(this).apply {
+    private fun makeSpinner(sel: Int, key: String) = Spinner(this).apply {
         adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, langs.map { it.name })
-        setSelection(sel)
+        // язык восстанавливается по коду (надёжнее номера), запасной вариант — сохранённый номер
+        val savedTag = prefs.getString(key + "_tag", null)
+        val byTag = if (savedTag != null) langs.indexOfFirst { it.tag == savedTag } else -1
+        setSelection((if (byTag >= 0) byTag else prefs.getInt(key, sel)).coerceIn(0, langs.size - 1))
         onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { runSetup(); ensureModel(langs[pos]); preloadAsr() }
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                // commit() — запись сразу, чтобы язык не потерялся, даже если приложение закроют мгновенно
+                prefs.edit().putInt(key, pos).putString(key + "_tag", langs[pos].tag).commit()
+                runSetup(); ensureModel(langs[pos]); preloadAsr()
+            }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
     }
@@ -211,6 +226,7 @@ class MainActivity : Activity() {
             addView(icon("★", TEAL) { fav() }); addView(spacer())
             addView(icon("🔊", TEAL) { speak(botText, src()) })
             addView(icon("⧉", TEAL) { copy(botText) })
+            addView(icon("🎓", TEAL) { showLecture() })
             addView(icon("⋮", Color.DKGRAY) { }.also { v -> v.setOnClickListener { menu(v) } })
         }
         botTv = TextView(this).apply {
@@ -234,8 +250,8 @@ class MainActivity : Activity() {
             addView(micBot)
             addView(circle("✕", Color.LTGRAY, 52) { clearAll() })
         }
-        spSrc = makeSpinner(0)
-        spDst = makeSpinner(1)
+        spSrc = makeSpinner(0, "lang_src")
+        spDst = makeSpinner(1, "lang_dst")
         val lp = { LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val langRow = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, dp(12), dp(12))
@@ -250,8 +266,13 @@ class MainActivity : Activity() {
         }
         root.addView(top); root.addView(bottom)
         setContentView(root)
+        mainRoot = root
+        botText = prefs.getString("last_bot", "") ?: ""
+        topText = prefs.getString("last_top", "") ?: ""
+        if (botText.isNotEmpty()) botTv.text = botText
+        if (topText.isNotEmpty()) topTv.text = topText
         root.post { runSetup(); autoMaintenance() }
-        if (asrOk) {
+        if (asrOk || parakeetOk) {
             try { bindService(Intent(this, AsrService::class.java), asrConn, Context.BIND_AUTO_CREATE) } catch (e: Throwable) { }
         }
         val cf = File(filesDir, "crash.txt")
@@ -338,7 +359,7 @@ class MainActivity : Activity() {
                 override fun onError(code: Int) {
                     idle()
                     if (code == 9) { botTv.text = errText(code); return }
-                    if (code != 7 && code != 6 && asrOk && whisperReady()) {
+                    if (code != 7 && code != 6 && engineAvailable(whisperSize()) && whisperReady()) {
                         botTv.text = "Переключаюсь на офлайн-распознавание…"
                         ui.postDelayed({ if (listeningSide == -1) listenOffline(side, a, b) }, 200)
                         return
@@ -381,6 +402,11 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, g: IntArray) {
+        if (c == 6) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) lecStart()
+            else lecSay("Без доступа к микрофону непрерывный перевод не работает.")
+            return
+        }
         if (c == 2) { runSetup(); return }
         if (g.isNotEmpty() && g[0] == PackageManager.PERMISSION_GRANTED && pendingSide != -1) listen(pendingSide)
         pendingSide = -1
@@ -389,6 +415,7 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 5) { if (resultCode == RESULT_OK) data?.data?.let { lecExport(it) }; return }
         if (requestCode != 3) return
         val t = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         val a = dlgA; val b = dlgB
@@ -445,23 +472,34 @@ class MainActivity : Activity() {
     private val asrOk: Boolean by lazy {
         try { Class.forName("com.talk.translator.WhisperImpl", false, javaClass.classLoader); true } catch (e: Throwable) { false }
     }
+    private val parakeetOk: Boolean by lazy {
+        try { Class.forName("com.talk.translator.ParakeetImpl", false, javaClass.classLoader); true } catch (e: Throwable) { false }
+    }
+    private fun engineAvailable(id: String) = if (wmodel(id).kind == "parakeet") parakeetOk else asrOk
     @Volatile private var recording = false
     private var asrNote = ""
 
-    class WModel(val id: String, val title: String, val repo: String, val prefix: String, val encMb: Int, val decMb: Int)
+    class WModel(val id: String, val title: String, val repo: String, val prefix: String, val encMb: Int, val decMb: Int,
+                 val kind: String = "whisper", val files: List<String>? = null)
     private val wmodels = listOf(
-        WModel("tiny", "tiny — самая быстрая, качество хуже", "csukuangfj/sherpa-onnx-whisper-tiny", "tiny", 13, 90),
-        WModel("base", "base — быстрая, качество среднее", "csukuangfj/sherpa-onnx-whisper-base", "base", 29, 131),
-        WModel("small", "small — хорошее качество, быстро", "csukuangfj/sherpa-onnx-whisper-small", "small", 110, 260),
-        WModel("medium", "medium — очень хорошее качество, медленнее", "csukuangfj/sherpa-onnx-whisper-medium", "medium", 330, 490),
-        WModel("turbo", "large-v3-turbo — высокое качество, долго", "soniqo/Whisper-Large-v3-Turbo-ONNX", "turbo", 643, 344),
-        WModel("large-v3", "large-v3 — максимум качества, очень долго", "csukuangfj/sherpa-onnx-whisper-large-v3", "large-v3", 767, 1010))
-    private fun wmodel(id: String) = wmodels.firstOrNull { it.id == id } ?: wmodels[2]
+        WModel("parakeet", "Parakeet v3 — быстро и точно (ru, es, en, de, fr, it, pl, pt, uk…) — рекомендую",
+            "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "", 622, 18, "parakeet",
+            listOf("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")),
+        WModel("tiny", "Whisper tiny — самая быстрая, качество хуже", "csukuangfj/sherpa-onnx-whisper-tiny", "tiny", 13, 90),
+        WModel("base", "Whisper base — быстрая, качество среднее", "csukuangfj/sherpa-onnx-whisper-base", "base", 29, 131),
+        WModel("small", "Whisper small — хорошее качество, быстро", "csukuangfj/sherpa-onnx-whisper-small", "small", 110, 260),
+        WModel("medium", "Whisper medium — очень хорошее качество, медленнее", "csukuangfj/sherpa-onnx-whisper-medium", "medium", 330, 490),
+        WModel("turbo", "Whisper large-v3-turbo — высокое качество, долго", "soniqo/Whisper-Large-v3-Turbo-ONNX", "turbo", 643, 344),
+        WModel("large-v3", "Whisper large-v3 — максимум качества, очень долго", "csukuangfj/sherpa-onnx-whisper-large-v3", "large-v3", 767, 1010))
+    private fun wmodel(id: String) = wmodels.firstOrNull { it.id == id } ?: wmodels.first { it.id == "small" }
     private fun whisperSize() = prefs.getString("whisper", "small") ?: "small"
     private fun whisperMb(id: String) = wmodel(id).encMb + wmodel(id).decMb
-    private fun bigModel(id: String = whisperSize()) = wmodel(id).encMb > 500
-    // у больших моделей язык определяется автоматически: так не нужно перезагружать модель при смене языка
-    private fun asrLang(l: Lang, size: String = whisperSize()) = if (bigModel(size)) "" else l.tag.substringBefore('-')
+    private fun isParakeet(id: String = whisperSize()) = wmodel(id).kind == "parakeet"
+    // Whisper всегда работает с явным языком (так меньше «бреда»); Parakeet определяет язык сам
+    private fun asrLang(l: Lang, size: String = whisperSize()) = if (isParakeet(size)) "" else l.tag.substringBefore('-')
+    private fun maxLoadedFor(size: String) = if (isParakeet(size) || size == "large-v3") 1 else 2
+    private val parakeetLangs = setOf("bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt",
+        "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk")
     private fun whisperDir(size: String) = File(filesDir, "whisper/$size")
     private fun whisperReady(size: String = whisperSize()) = File(whisperDir(size), ".ok").exists()
 
@@ -503,10 +541,14 @@ class MainActivity : Activity() {
             try {
                 val dir = whisperDir(size); dir.mkdirs(); File(dir, ".ok").delete()
                 val base = "https://huggingface.co/${m.repo}/resolve/main/"
-                val names = listOf("${m.prefix}-encoder.int8.onnx", "${m.prefix}-decoder.int8.onnx", "${m.prefix}-tokens.txt")
-                val tot = (m.encMb + m.decMb + 1).toDouble()
-                val weight = doubleArrayOf(m.encMb / tot, m.decMb / tot, 1 / tot)
-                val start = doubleArrayOf(0.0, weight[0], weight[0] + weight[1])
+                val names = m.files ?: listOf("${m.prefix}-encoder.int8.onnx", "${m.prefix}-decoder.int8.onnx", "${m.prefix}-tokens.txt")
+                val sizesMb = if (m.files != null) listOf(m.encMb.toDouble(), 12.0, 6.0, 0.1)
+                              else listOf(m.encMb.toDouble(), m.decMb.toDouble(), 1.0)
+                val tot = sizesMb.sum()
+                val start = DoubleArray(names.size)
+                val weight = DoubleArray(names.size)
+                var acc = 0.0
+                for (i in names.indices) { start[i] = acc / tot; weight[i] = sizesMb[i] / tot; acc += sizesMb[i] }
                 for (idx in names.indices) {
                     fetchFile(base + names[idx], File(dir, names[idx])) { pc ->
                         val total = ((start[idx] + pc / 100.0 * weight[idx]) * 100).toInt().coerceIn(0, 99)
@@ -566,8 +608,13 @@ class MainActivity : Activity() {
         val lang = asrLang(l, size)
         val key = "$size:$lang"
         if (loadedKeys.contains(key)) { cb(null); return }
-        val maxN = if (bigModel(size)) 1 else 2
-        val b = Bundle().apply { putString("dir", whisperDir(size).absolutePath); putString("lang", lang); putInt("max", maxN) }
+        val maxN = maxLoadedFor(size)
+        val b = Bundle().apply {
+            putString("engine", wmodel(size).kind)
+            putString("dir", whisperDir(size).absolutePath)
+            putString("lang", lang)
+            putInt("max", maxN)
+        }
         asrSend(1, b) { _, err, _ ->
             if (err == null) {
                 loadedKeys.removeAll { !it.startsWith("$size:") }
@@ -580,9 +627,9 @@ class MainActivity : Activity() {
 
     // заранее загружаем модель в память, чтобы первая фраза не ждала загрузки
     private fun preloadAsr() {
-        if (!asrOk || !whisperReady() || asrMessenger == null) return
+        if (!engineAvailable(whisperSize()) || !whisperReady() || asrMessenger == null) return
         ensureAsr(src()) { }
-        if (!bigModel()) ensureAsr(dst()) { }
+        if (maxLoadedFor(whisperSize()) > 1) ensureAsr(dst()) { }
     }
 
     private fun releaseAsr() {
@@ -590,10 +637,36 @@ class MainActivity : Activity() {
         if (asrMessenger != null) asrSend(3, Bundle()) { _, _, _ -> }
     }
 
+    // проверка: распознанный текст должен быть в алфавите нужного языка (иначе это «бред» модели)
+    private fun scriptOk(text: String, lang: String): Boolean {
+        var cyr = 0; var lat = 0; var other = 0
+        for (ch in text) {
+            if (!ch.isLetter()) continue
+            if (Character.UnicodeBlock.of(ch) == Character.UnicodeBlock.CYRILLIC) cyr++
+            else if (ch.code < 0x250) lat++
+            else other++
+        }
+        val total = cyr + lat + other
+        if (total == 0) return false
+        return when (lang) {
+            "ru", "uk" -> cyr * 100 / total >= 60
+            "en", "de", "fr", "es", "it", "pt", "pl", "tr" -> lat * 100 / total >= 70
+            else -> true
+        }
+    }
+
     private fun listenOffline(side: Int, a: Lang, b: Lang) {
-        if (!asrOk) { botTv.text = "Офлайн-распознавание недоступно: сборка ${variantInfo()}. Нужен интернет."; return }
+        val size = whisperSize()
+        if (!engineAvailable(size)) {
+            botTv.text = "Эта модель распознавания недоступна: сборка ${variantInfo()}. Выберите другую модель (⋮ → ⚙ → Модель офлайн-распознавания)."
+            return
+        }
         if (!whisperReady()) {
             botTv.text = "Офлайн-распознавание ещё не скачано. Подключитесь к интернету: ⋮ → ⚙ → Модель офлайн-распознавания."
+            return
+        }
+        if (isParakeet(size) && a.tag.substringBefore('-') !in parakeetLangs) {
+            botTv.text = "Модель Parakeet не знает язык «${a.name}». Выберите Whisper: ⋮ → ⚙ → Модель офлайн-распознавания."
             return
         }
         listeningSide = side
@@ -604,7 +677,7 @@ class MainActivity : Activity() {
         thread {
             val sr = 16000
             val buf = FloatArray(sr * 30)
-            var n = 0; var speech = false; var silentMs = 0
+            var n = 0; var speech = false; var silentMs = 0; var speechChunks = 0
             var ar: AudioRecord? = null
             try {
                 val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -622,7 +695,7 @@ class MainActivity : Activity() {
                     val rms = Math.sqrt(sum / r)
                     val lvl = (rms * 8).toFloat()
                     runOnUiThread { micFor(side).level(lvl) }
-                    if (rms > 0.012) { speech = true; silentMs = 0 }
+                    if (rms > 0.012) { speech = true; speechChunks++; silentMs = 0 }
                     else if (speech) { silentMs += 100; if (silentMs >= 1000) break }
                     else if (n > sr * 8) break
                     if (n > sr * 12) break
@@ -636,7 +709,16 @@ class MainActivity : Activity() {
                 try { ar?.release() } catch (e: Throwable) { }
             }
             recording = false
-            if (!speech) { runOnUiThread { idle(); botTv.text = errText(6) }; return@thread }
+            if (!speech || speechChunks < 3) { runOnUiThread { idle(); botTv.text = errText(6) }; return@thread }
+            // выравниваем громкость: тихая запись — главная причина «бреда» у Whisper
+            var peak = 0f
+            for (i in 0 until n) { val v = Math.abs(buf[i]); if (v > peak) peak = v }
+            if (peak < 0.01f) {
+                runOnUiThread { idle(); botTv.text = "Слишком тихо. Говорите ближе к микрофону телефона." }
+                return@thread
+            }
+            val gain = minOf(8f, 0.8f / peak)
+            if (gain > 1.2f) for (i in 0 until n) buf[i] = buf[i] * gain
             val f = File(cacheDir, "asr_in.f32")
             try {
                 val bb = java.nio.ByteBuffer.allocate(n * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -653,11 +735,19 @@ class MainActivity : Activity() {
                     botTv.text = "Распознаю…"
                     ensureAsr(a) { err ->
                         if (err != null) { botTv.text = "Ошибка загрузки модели: $err"; return@ensureAsr }
-                        val bd = Bundle().apply { putString("path", f.absolutePath); putString("lang", asrLang(a)) }
+                        val bd = Bundle().apply {
+                            putString("engine", wmodel(size).kind)
+                            putString("path", f.absolutePath)
+                            putString("lang", asrLang(a, size))
+                        }
                         asrSend(2, bd) { text, err2, ms ->
                             if (err2 != null) { botTv.text = "Ошибка офлайн-распознавания: $err2"; return@asrSend }
                             val t = text.trim()
                             if (t.length < 2) { botTv.text = "Речь не распознана. Нажмите микрофон и повторите."; return@asrSend }
+                            if (!scriptOk(t, a.tag.substringBefore('-'))) {
+                                botTv.text = "Распознан текст не на том языке («$t»). Повторите ближе к микрофону."
+                                return@asrSend
+                            }
                             asrNote = "⏱ распознавание " + String.format("%.1f", ms / 1000.0) + " с"
                             translate(side, t, a, b)
                         }
@@ -669,7 +759,7 @@ class MainActivity : Activity() {
 
     private fun prepareOffline() {
         if (!hasNet()) { note("Нужен интернет, чтобы скачать офлайн-пакеты."); return }
-        if (asrOk && !whisperReady()) downloadWhisper()
+        if (engineAvailable(whisperSize()) && !whisperReady()) downloadWhisper()
         for (l in listOf(src(), dst()).distinct()) {
             ensureModel(l)
             val v = selectedVoice(l)
@@ -684,7 +774,7 @@ class MainActivity : Activity() {
                 val sb = StringBuilder()
                 sb.append("Сборка: ").append(variantInfo()).append(" (sherpa-onnx ").append(sherpaInfo()).append(")\n\n")
                 sb.append("Распознавание речи (модель ${whisperSize()}): ")
-                    .append(if (!asrOk) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
+                    .append(if (!engineAvailable(whisperSize())) "недоступно в этой сборке" else if (whisperReady()) "✓ скачано" else "✗ не скачано")
                     .append("\n\n")
                 for (l in listOf(src(), dst()).distinct()) {
                     val code = mlCode(l)
@@ -711,7 +801,8 @@ class MainActivity : Activity() {
         fun label(m: WModel): String {
             val st = if (whisperReady(m.id)) "✓ скачана" else "не скачана"
             val use = if (m.id == whisperSize()) "   ▶ используется" else ""
-            return m.title + "\nоколо " + whisperMb(m.id) + " МБ · " + st + use
+            val av = if (!engineAvailable(m.id)) " · недоступна в этой сборке" else ""
+            return m.title + "\nоколо " + whisperMb(m.id) + " МБ · " + st + av + use
         }
         fun refresh() { wmodels.forEachIndexed { i, m -> boxes[i].text = label(m) } }
         for (m in wmodels) {
@@ -732,8 +823,8 @@ class MainActivity : Activity() {
                 val sel = selected()
                 if (sel.isEmpty()) { note("Отметьте модели галочками"); return@btn }
                 if (!hasNet()) { note("Нужен интернет, чтобы скачать модель."); return@btn }
-                val todo = sel.filter { !whisperReady(it.id) }
-                if (todo.isEmpty()) { note("Выбранные модели уже скачаны."); return@btn }
+                val todo = sel.filter { !whisperReady(it.id) && engineAvailable(it.id) }
+                if (todo.isEmpty()) { note("Выбранные модели уже скачаны или недоступны в этой сборке."); return@btn }
                 dlg?.dismiss()
                 todo.forEach { downloadWhisper(it.id) }
             })
@@ -741,6 +832,7 @@ class MainActivity : Activity() {
                 val sel = selected()
                 if (sel.size != 1) { note("Отметьте ровно одну модель."); return@btn }
                 val m = sel[0]
+                if (!engineAvailable(m.id)) { note("Эта модель недоступна в этой сборке."); return@btn }
                 if (!whisperReady(m.id)) { note("Сначала скачайте модель «${m.id}»."); return@btn }
                 prefs.edit().putString("whisper", m.id).apply()
                 releaseAsr(); refresh(); preloadAsr()
@@ -758,6 +850,765 @@ class MainActivity : Activity() {
         }
         col.addView(row)
         dlg = XD(this).setTitle("Модель офлайн-распознавания").setView(ScrollView(this).apply { addView(col) }).show()
+    }
+
+    // ---------------------------------------------------------------- непрерывный перевод (лекция)
+    private class LSeg(val startMs: Long, val endMs: Long, var text: String)
+    private class LCap(val startMs: Long, val endMs: Long, val samples: FloatArray)
+
+    private val lecLock = Any()
+    @Volatile private var inLecture = false
+    @Volatile private var lecLive = false
+    @Volatile private var lecPaused = true
+    @Volatile private var lecReplay = false
+    @Volatile private var lecSpeaking = false
+    @Volatile private var lecCursor = 0
+    @Volatile private var lecGen = 0
+    private var mainRoot: View? = null
+    private var lecRoot: View? = null
+    private var lecStatusTv: TextView? = null
+    private var lecMsgTv: TextView? = null
+    private var lecTextTv: TextView? = null
+    private var lecScroll: ScrollView? = null
+    private var lecSpeedTv: TextView? = null
+    private var lecSpSrc: Spinner? = null
+    private var lecSpDst: Spinner? = null
+    private var lecSrc: Lang = langs[0]
+    private var lecDst: Lang = langs[1]
+    private var lecSpeed = 1.0f
+    private var lecId = ""
+    private var lecTitle = ""
+    private var lecCreated = 0L
+    private var lecDir: File? = null
+    private val lecSegs = ArrayList<LSeg>()
+    private val lecTr = HashMap<String, ArrayList<String>>()
+    private val lecRates = HashMap<String, Int>()
+    private var lecOrigOut: java.io.OutputStream? = null
+    private var lecTransOut: java.io.OutputStream? = null
+    private var lecTransKey = ""
+    private val asrQ = LinkedBlockingQueue<LCap>()
+    private val ttsQ = LinkedBlockingQueue<Pair<Int, String>>()
+    private val mlClients = HashMap<String, com.google.mlkit.nl.translate.Translator>()
+
+    private fun lecSay(msg: String) { runOnUiThread { lecMsgTv?.text = msg } }
+
+    private fun lecReadLangs() {
+        if (lecReplay) return
+        lecSpSrc?.let { lecSrc = langs[it.selectedItemPosition.coerceIn(0, langs.size - 1)] }
+        lecSpDst?.let { lecDst = langs[it.selectedItemPosition.coerceIn(0, langs.size - 1)] }
+    }
+
+    private fun lecUpdateUi() {
+        runOnUiThread {
+            val base = when {
+                lecLive && !lecPaused -> if (lecReplay) "▶ Воспроизведение…" else "● Слушаю и перевожу…"
+                lecLive -> "⏸ Пауза"
+                lecReplay -> "Готово · нажмите ▶ Старт, чтобы послушать ещё раз"
+                lecSegs.isNotEmpty() -> "Остановлено · фраз: " + lecSegs.size
+                else -> "Нажмите ▶ Старт"
+            }
+            val q = ttsQ.size
+            lecStatusTv?.text = base + (if (q > 0) " · в очереди озвучки: $q" else "")
+            lecSpSrc?.isEnabled = !lecLive
+            lecSpDst?.isEnabled = !lecReplay
+        }
+    }
+
+    private fun lecShow() {
+        val sb = StringBuilder()
+        synchronized(lecLock) {
+            val total = lecSegs.size
+            val from = if (lecReplay) maxOf(0, lecCursor - 2) else maxOf(0, total - 80)
+            val to = if (lecReplay) minOf(total, lecCursor + 6) else total
+            for (i in from until to) {
+                sb.append(i + 1).append(". ").append(lecSegs[i].text).append("\n")
+                val tr = lecTr[lecDst.tag]?.getOrNull(i) ?: ""
+                if (tr.isNotEmpty()) sb.append("   → ").append(tr).append("\n")
+                sb.append("\n")
+            }
+        }
+        runOnUiThread {
+            lecTextTv?.text = sb.toString()
+            if (!lecReplay) lecScroll?.post { lecScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun showLecture() {
+        if (inLecture) return
+        if (lecRoot == null) buildLecture()
+        val r = lecRoot ?: return
+        inLecture = true
+        setContentView(r)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        lecShow(); lecUpdateUi()
+    }
+
+    private fun lecExit() {
+        lecStopAll()
+        lecReplay = false
+        inLecture = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        mainRoot?.let { setContentView(it) }
+    }
+
+    private fun buildLecture() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; fitsSystemWindows = true
+            setBackgroundColor(Color.WHITE); setPadding(dp(12), dp(6), dp(12), dp(8))
+        }
+        val head = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "🎓 Непрерывный перевод"; textSize = 18f; setTextColor(Color.BLACK)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "✕"; textSize = 26f; setTextColor(Color.DKGRAY)
+                setPadding(dp(14), dp(6), dp(6), dp(6)); setOnClickListener { lecExit() }
+            })
+        }
+        fun spin(key: String, def: Int) = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, langs.map { it.name })
+            setSelection(prefs.getInt(key, def).coerceIn(0, langs.size - 1))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (!lecReplay) { prefs.edit().putInt(key, pos).apply(); lecReadLangs() }
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        lecSpSrc = spin("lec_src", prefs.getInt("lang_src", 0))
+        lecSpDst = spin("lec_dst", prefs.getInt("lang_dst", 1))
+        lecReadLangs()
+        val lp = { LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val langRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "Лекция:"; textSize = 12f })
+            addView(lecSpSrc, lp())
+            addView(TextView(this@MainActivity).apply { text = "→"; textSize = 18f; setPadding(dp(6), 0, dp(6), 0) })
+            addView(lecSpDst, lp())
+        }
+        lecStatusTv = TextView(this).apply { textSize = 15f; setTextColor(Color.parseColor("#00796B")); setPadding(dp(4), dp(6), dp(4), 0) }
+        lecMsgTv = TextView(this).apply { textSize = 12f; setTextColor(Color.GRAY); setPadding(dp(4), 0, dp(4), dp(4)) }
+        lecTextTv = TextView(this).apply { textSize = 16f; setTextColor(Color.BLACK); setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        lecScroll = ScrollView(this).apply {
+            addView(lecTextTv)
+            setBackgroundColor(Color.parseColor("#F4F8F7"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        lecSpeedTv = TextView(this).apply { textSize = 13f; setPadding(dp(4), dp(8), dp(4), 0) }
+        val seek = SeekBar(this).apply {
+            max = 15
+            progress = ((prefs.getFloat("lec_speed", 1.0f) - 0.7f) * 10f + 0.5f).toInt().coerceIn(0, 15)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    lecSpeed = 0.7f + p / 10f
+                    lecSpeedTv?.text = "Скорость озвучки перевода: ×" + String.format("%.1f", lecSpeed) + "  (при отставании ускоряется само)"
+                    if (fromUser) prefs.edit().putFloat("lec_speed", lecSpeed).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        lecSpeed = 0.7f + seek.progress / 10f
+        lecSpeedTv?.text = "Скорость озвучки перевода: ×" + String.format("%.1f", lecSpeed) + "  (при отставании ускоряется само)"
+        fun lbtn(t: String, bg: Int, onClick: () -> Unit) = Button(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 14f; isAllCaps = false
+            background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(24).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { setMargins(dp(3), dp(6), dp(3), 0) }
+            setOnClickListener { onClick() }
+        }
+        val row1 = LinearLayout(this).apply {
+            addView(lbtn("▶ Старт", TEAL) { lecStart() })
+            addView(lbtn("⏸ Пауза", DARK) { lecPause() })
+        }
+        val row2 = LinearLayout(this).apply {
+            addView(lbtn("💾 Сохранить", Color.parseColor("#455A64")) { lecSaveDialog() })
+            addView(lbtn("📚 Лекции", Color.parseColor("#455A64")) { lecLibrary() })
+            addView(lbtn("🆕 Новая", Color.parseColor("#455A64")) { lecNew() })
+        }
+        root.addView(head); root.addView(langRow); root.addView(lecStatusTv); root.addView(lecMsgTv)
+        root.addView(lecScroll); root.addView(lecSpeedTv); root.addView(seek); root.addView(row1); root.addView(row2)
+        lecRoot = root
+    }
+
+    // ---------- управление ----------
+    private fun lecStart() {
+        lecReadLangs()
+        if (!lecLive && lecReplay) { val d = lecDir; if (d != null) { lecReplayStart(d, lecDst); return } }
+        if (!lecLive) { if (!lecBegin()) return }
+        lecPaused = false
+        lecUpdateUi()
+    }
+
+    private fun lecPause() {
+        if (!lecLive) return
+        lecPaused = true
+        try { neural?.stop() } catch (e: Throwable) { }
+        try { tts?.stop() } catch (e: Throwable) { }
+        lecUpdateUi()
+    }
+
+    private fun lecNew() {
+        XD(this).setTitle("Начать новую лекцию?")
+            .setMessage("Текущая лекция останется в библиотеке «📚 Лекции».")
+            .setPositiveButton("Да") { _, _ ->
+                lecStopAll(); lecReplay = false; lecDir = null
+                synchronized(lecLock) { lecSegs.clear(); lecTr.clear(); lecRates.clear() }
+                lecMsgTv?.text = ""; lecShow(); lecUpdateUi()
+            }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun lecForeground(on: Boolean) {
+        if (on && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        try {
+            val i = Intent(this, LectureKeepService::class.java)
+            if (on) { if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i) } else stopService(i)
+        } catch (e: Throwable) { }
+    }
+
+    private fun lecBegin(): Boolean {
+        val size = whisperSize()
+        if (!engineAvailable(size) || !whisperReady()) {
+            lecSay("Для непрерывного перевода нужна офлайн-модель распознавания. Скачайте её: ⋮ → ⚙ → Модель офлайн-распознавания (рекомендую Parakeet v3).")
+            return false
+        }
+        if (isParakeet(size) && lecSrc.tag.substringBefore('-') !in parakeetLangs) {
+            lecSay("Модель Parakeet не знает язык «${lecSrc.name}». Выберите модель Whisper.")
+            return false
+        }
+        val perms = ArrayList<String>()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) perms.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            && wizardSeen.add("notif")) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (perms.isNotEmpty()) { requestPermissions(perms.toTypedArray(), 6); return false }
+        val id = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = File(filesDir, "lectures/$id")
+        dir.mkdirs()
+        synchronized(lecLock) {
+            lecSegs.clear(); lecTr.clear(); lecRates.clear()
+            lecId = id; lecCreated = System.currentTimeMillis(); lecDir = dir
+            lecTitle = "Лекция " + SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
+            lecOrigOut = java.io.BufferedOutputStream(java.io.FileOutputStream(File(dir, "orig.pcm")))
+        }
+        lecReplay = false
+        lecOpenTrans(lecDst.tag, true)
+        asrQ.clear(); ttsQ.clear()
+        lecLive = true; lecPaused = true
+        lecForeground(true)
+        thread { lecCapture() }
+        thread { lecProcess() }
+        thread { lecSpeaker() }
+        lecMsgTv?.text = "Лекция «$lecTitle» записывается в библиотеку приложения."
+        lecShow()
+        return true
+    }
+
+    private fun lecOpenTrans(tag: String, truncate: Boolean) {
+        val dir = lecDir ?: return
+        synchronized(lecLock) {
+            try { lecTransOut?.close() } catch (e: Throwable) { }
+            lecTransKey = tag
+            lecTransOut = java.io.BufferedOutputStream(java.io.FileOutputStream(File(dir, "trans_$tag.pcm"), !truncate))
+        }
+    }
+
+    private fun lecStopAll() {
+        lecGen++
+        lecLive = false; lecPaused = true
+        lecForeground(false)
+        asrQ.clear(); ttsQ.clear()
+        try { neural?.stop() } catch (e: Throwable) { }
+        try { tts?.stop() } catch (e: Throwable) { }
+        synchronized(lecLock) {
+            try { lecOrigOut?.close() } catch (e: Throwable) { }
+            lecOrigOut = null
+            try { lecTransOut?.close() } catch (e: Throwable) { }
+            lecTransOut = null
+        }
+        synchronized(mlClients) {
+            for (c in mlClients.values) { try { c.close() } catch (e: Throwable) { } }
+            mlClients.clear()
+        }
+        lecSaveJson()
+        lecUpdateUi()
+    }
+
+    // ---------- хранение ----------
+    private fun setTr(tag: String, idx: Int, t: String) {
+        synchronized(lecLock) {
+            val l = lecTr.getOrPut(tag) { ArrayList() }
+            while (l.size <= idx) l.add("")
+            l[idx] = t
+        }
+    }
+
+    private fun getTr(tag: String, idx: Int): String = synchronized(lecLock) { lecTr[tag]?.getOrNull(idx) ?: "" }
+
+    private fun lecSaveJson() {
+        val dir = lecDir ?: return
+        try {
+            val o = JSONObject()
+            synchronized(lecLock) {
+                o.put("id", lecId); o.put("title", lecTitle); o.put("src", lecSrc.tag); o.put("created", lecCreated)
+                val segs = JSONArray()
+                for (sg in lecSegs) segs.put(JSONObject().put("s", sg.startMs).put("e", sg.endMs).put("t", sg.text))
+                o.put("segs", segs)
+                val tr = JSONObject()
+                for ((k, v) in lecTr) { val arr = JSONArray(); for (x in v) arr.put(x); tr.put(k, arr) }
+                o.put("tr", tr)
+                val rt = JSONObject()
+                for ((k, v) in lecRates) rt.put(k, v)
+                o.put("rates", rt)
+            }
+            File(dir, "lecture.json").writeText(o.toString())
+        } catch (e: Throwable) { }
+    }
+
+    private fun lecLoad(dir: File): Boolean {
+        try {
+            val o = JSONObject(File(dir, "lecture.json").readText())
+            synchronized(lecLock) {
+                lecSegs.clear(); lecTr.clear(); lecRates.clear()
+                lecId = o.optString("id", dir.name); lecTitle = o.optString("title", dir.name); lecCreated = o.optLong("created")
+                val srcTag = o.optString("src", "ru-RU")
+                lecSrc = langs.firstOrNull { it.tag == srcTag } ?: langs[0]
+                val segs = o.getJSONArray("segs")
+                for (i in 0 until segs.length()) {
+                    val sg = segs.getJSONObject(i)
+                    lecSegs.add(LSeg(sg.getLong("s"), sg.getLong("e"), sg.getString("t")))
+                }
+                val tr = o.optJSONObject("tr")
+                if (tr != null) {
+                    val keys = tr.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val arr = tr.getJSONArray(k)
+                        val l = ArrayList<String>()
+                        for (i in 0 until arr.length()) l.add(arr.getString(i))
+                        lecTr[k] = l
+                    }
+                }
+                val rt = o.optJSONObject("rates")
+                if (rt != null) {
+                    val keys = rt.keys()
+                    while (keys.hasNext()) { val k = keys.next(); lecRates[k] = rt.getInt(k) }
+                }
+            }
+            lecDir = dir
+            return true
+        } catch (e: Throwable) { return false }
+    }
+
+    // ---------- запись звука и разбиение на фразы ----------
+    private fun lecFlush(parts: List<FloatArray>, startMs: Long, endMs: Long) {
+        var total = 0
+        for (pt in parts) total += pt.size
+        if (total < 8000) return
+        val all = FloatArray(total)
+        var o = 0
+        for (pt in parts) { System.arraycopy(pt, 0, all, o, pt.size); o += pt.size }
+        var peak = 0f
+        for (v in all) { val a = Math.abs(v); if (a > peak) peak = a }
+        if (peak < 0.01f) return
+        val gain = minOf(8f, 0.8f / peak)
+        if (gain > 1.2f) for (i in all.indices) all[i] = all[i] * gain
+        asrQ.offer(LCap(startMs, endMs, all))
+        lecUpdateUi()
+    }
+
+    private fun lecCapture() {
+        val gen = lecGen
+        val sr = 16000
+        var ar: AudioRecord? = null
+        var active = false
+        try {
+            val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val rec0 = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sr,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sr * 2))
+            ar = rec0
+            val chunk = ShortArray(sr / 10)
+            val pre = kotlin.collections.ArrayDeque<FloatArray>()
+            val seg = ArrayList<FloatArray>()
+            var inSeg = false
+            var silentMs = 0
+            var segLenMs = 0
+            var segStart = 0L
+            var totalMs = 0L
+            var noise = 0.008
+            while (lecLive && gen == lecGen) {
+                if (lecPaused) {
+                    if (active) { rec0.stop(); active = false }
+                    Thread.sleep(120)
+                    continue
+                }
+                if (!active) { rec0.startRecording(); active = true }
+                val r = rec0.read(chunk, 0, chunk.size)
+                if (r <= 0) continue
+                val f = FloatArray(r)
+                var sum = 0.0
+                for (i in 0 until r) { val v = chunk[i] / 32768f; f[i] = v; sum += (v * v).toDouble() }
+                try {
+                    val bb = ByteArray(r * 2)
+                    for (i in 0 until r) {
+                        bb[2 * i] = (chunk[i].toInt() and 0xFF).toByte()
+                        bb[2 * i + 1] = ((chunk[i].toInt() shr 8) and 0xFF).toByte()
+                    }
+                    synchronized(lecLock) { lecOrigOut?.write(bb) }
+                } catch (e: Throwable) { }
+                val ms = r * 1000 / sr
+                val rms = Math.sqrt(sum / r)
+                val speechNow = rms > maxOf(0.012, noise * 3.0)
+                if (!inSeg) {
+                    noise = noise * 0.95 + rms * 0.05
+                    if (speechNow) {
+                        inSeg = true
+                        seg.clear(); seg.addAll(pre); pre.clear(); seg.add(f)
+                        silentMs = 0
+                        segLenMs = ms * seg.size
+                        segStart = maxOf(0L, totalMs - (seg.size - 1).toLong() * ms)
+                    } else {
+                        pre.addLast(f)
+                        if (pre.size > 3) pre.removeFirst()
+                    }
+                } else {
+                    seg.add(f); segLenMs += ms
+                    if (speechNow) silentMs = 0 else silentMs += ms
+                    if (silentMs >= 700 || segLenMs >= 14000) {
+                        lecFlush(seg, segStart, totalMs + ms)
+                        inSeg = false; silentMs = 0
+                    }
+                }
+                totalMs += ms
+            }
+            if (inSeg) lecFlush(seg, segStart, totalMs)
+        } catch (e: Throwable) {
+            lecSay("Ошибка записи звука: ${e.message}")
+            lecPaused = true
+        } finally {
+            try { ar?.stop() } catch (e: Throwable) { }
+            try { ar?.release() } catch (e: Throwable) { }
+        }
+    }
+
+    // ---------- распознавание и перевод ----------
+    private fun asrBlocking(samples: FloatArray, l: Lang): Pair<String, String?> {
+        val f = File(cacheDir, "lec_seg.f32")
+        try {
+            val bb = java.nio.ByteBuffer.allocate(samples.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            bb.asFloatBuffer().put(samples, 0, samples.size)
+            f.writeBytes(bb.array())
+        } catch (e: Throwable) { return Pair("", "ошибка записи файла: ${e.message}") }
+        val latch = CountDownLatch(1)
+        var text = ""
+        var err: String? = null
+        val size = whisperSize()
+        runOnUiThread {
+            ensureAsr(l) { e ->
+                if (e != null) { err = e; latch.countDown() }
+                else {
+                    val bd = Bundle().apply {
+                        putString("engine", wmodel(size).kind)
+                        putString("path", f.absolutePath)
+                        putString("lang", asrLang(l, size))
+                    }
+                    asrSend(2, bd) { t, e2, _ -> text = t; err = e2; latch.countDown() }
+                }
+            }
+        }
+        if (!latch.await(180, TimeUnit.SECONDS)) return Pair("", "превышено время ожидания распознавания")
+        return Pair(text, err)
+    }
+
+    private fun mlTranslateBlocking(text: String, a: Lang, b: Lang): String? {
+        val sc = mlCode(a) ?: return null
+        val tc = mlCode(b) ?: return null
+        return try {
+            val t = synchronized(mlClients) {
+                mlClients.getOrPut("$sc>$tc") {
+                    Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(sc).setTargetLanguage(tc).build())
+                }
+            }
+            Tasks.await(t.downloadModelIfNeeded(DownloadConditions.Builder().build()), 120, TimeUnit.SECONDS)
+            Tasks.await(t.translate(text), 60, TimeUnit.SECONDS)
+        } catch (e: Throwable) { null }
+    }
+
+    private fun translateBlocking(text: String, a: Lang, b: Lang): String? {
+        if (!useOffline()) {
+            var r: String? = try { googleTranslate(text, a, b) } catch (e: Exception) { null }
+            if (r.isNullOrBlank()) r = try { edgeTranslate(text, a, b) } catch (e: Exception) { null }
+            if (!r.isNullOrBlank()) return r
+        }
+        return mlTranslateBlocking(text, a, b)
+    }
+
+    private fun lecProcess() {
+        val gen = lecGen
+        while (lecLive && gen == lecGen) {
+            val cap = asrQ.poll(300, TimeUnit.MILLISECONDS)
+            if (cap == null) continue
+            val srcL = lecSrc
+            val dstL = lecDst
+            val res = asrBlocking(cap.samples, srcL)
+            if (res.second != null) { lecSay("Ошибка распознавания: " + res.second); continue }
+            val t = res.first.trim()
+            if (t.length < 2 || !scriptOk(t, srcL.tag.substringBefore('-'))) continue
+            val idx = synchronized(lecLock) { lecSegs.add(LSeg(cap.startMs, cap.endMs, t)); lecSegs.size - 1 }
+            lecShow()
+            val tr = translateBlocking(t, srcL, dstL)
+            if (tr.isNullOrBlank()) { lecSay("Не удалось перевести фразу ${idx + 1}"); continue }
+            setTr(dstL.tag, idx, tr)
+            lecSaveJson()
+            lecShow()
+            ttsQ.offer(Pair(idx, tr))
+            lecUpdateUi()
+        }
+    }
+
+    // ---------- озвучка перевода ----------
+    private fun lecEffectiveSpeed(): Float {
+        val boost = if (lecReplay) 0f else 0.12f * maxOf(0, ttsQ.size - 1)
+        return minOf(2.2f, lecSpeed + boost)
+    }
+
+    private fun lecWritePcm(tag: String, samples: FloatArray, rate: Int) {
+        try {
+            if (lecTransKey != tag) lecOpenTrans(tag, false)
+            val bb = ByteArray(samples.size * 2)
+            for (i in samples.indices) {
+                val v = (samples[i] * 32767f).toInt().coerceIn(-32768, 32767)
+                bb[2 * i] = (v and 0xFF).toByte()
+                bb[2 * i + 1] = ((v shr 8) and 0xFF).toByte()
+            }
+            val gap = ByteArray((rate * 0.3).toInt() * 2)
+            synchronized(lecLock) { lecTransOut?.write(bb); lecTransOut?.write(gap); lecRates[tag] = rate }
+        } catch (e: Throwable) { }
+    }
+
+    private fun lecSpeak(text: String) {
+        val l = lecDst
+        val speed = lecEffectiveSpeed()
+        val n = neural
+        val v = selectedVoice(l)
+        try {
+            if (prefs.getString("tts", "neural") == "neural" && n != null && v != null && voiceReady(v)) {
+                val samples = synchronized(neuralLock) {
+                    if (loadedModel != v.model) {
+                        if (!n.load(voiceDir(v).absolutePath)) throw Exception("файлы голоса не найдены")
+                        loadedModel = v.model
+                    }
+                    n.synth(text, speed)
+                }
+                if (samples.isEmpty()) return
+                lecWritePcm(l.tag, samples, n.sampleRate())
+                n.playSamples(samples)
+            } else {
+                val t = tts
+                if (t != null && ttsReady) {
+                    t.setLanguage(Locale.forLanguageTag(l.tag))
+                    t.setSpeechRate(minOf(2.5f, maxOf(0.5f, speed)))
+                    t.speak(text, TextToSpeech.QUEUE_ADD, null, "lec")
+                    Thread.sleep(300)
+                    var guard = 0
+                    while (lecLive && !lecPaused && t.isSpeaking && guard < 600) { Thread.sleep(100); guard++ }
+                }
+            }
+        } catch (e: Throwable) { lecSay("Озвучка: ${e.message}") }
+    }
+
+    private fun lecSpeaker() {
+        val gen = lecGen
+        while (lecLive && gen == lecGen) {
+            val item = ttsQ.poll(300, TimeUnit.MILLISECONDS)
+            if (item == null) continue
+            while (lecLive && gen == lecGen && lecPaused) Thread.sleep(150)
+            if (!(lecLive && gen == lecGen)) break
+            lecSpeaking = true
+            lecCursor = item.first
+            if (lecReplay) lecShow()
+            lecSpeak(item.second)
+            lecSpeaking = false
+            lecUpdateUi()
+        }
+    }
+
+    // ---------- библиотека лекций и повторное прослушивание на другом языке ----------
+    private fun fmtMs(ms: Long) = String.format("%02d:%02d", ms / 60000, (ms / 1000) % 60)
+
+    private fun lecLibrary() {
+        val root = File(filesDir, "lectures")
+        val dirs = (root.listFiles() ?: emptyArray()).filter { File(it, "lecture.json").exists() }.sortedByDescending { it.name }
+        if (dirs.isEmpty()) { note("Сохранённых лекций пока нет."); return }
+        val labels = dirs.map { d ->
+            try {
+                val o = JSONObject(File(d, "lecture.json").readText())
+                val n = o.optJSONArray("segs")?.length() ?: 0
+                o.optString("title", d.name) + "\n" +
+                    SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(o.optLong("created"))) + " · фраз: " + n
+            } catch (e: Throwable) { d.name }
+        }.toTypedArray()
+        XD(this).setTitle("📚 Мои лекции").setItems(labels) { _, i -> lecOpen(dirs[i]) }.show()
+    }
+
+    private fun lecOpen(dir: File) {
+        val items = (langs.map { "Слушать на языке: " + it.name } + "🗑 Удалить эту лекцию").toTypedArray()
+        XD(this).setTitle("Лекция").setItems(items) { _, i ->
+            if (i < langs.size) lecReplayStart(dir, langs[i])
+            else XD(this).setTitle("Удалить лекцию?").setMessage("Аудио и тексты этой лекции будут удалены из приложения. Сохранённые в папку копии не затрагиваются.")
+                .setPositiveButton("Удалить") { _, _ ->
+                    if (lecDir == dir) { lecStopAll(); lecDir = null; synchronized(lecLock) { lecSegs.clear(); lecTr.clear() }; lecShow() }
+                    dir.deleteRecursively(); note("Лекция удалена.")
+                }.setNegativeButton("Отмена", null).show()
+        }.show()
+    }
+
+    private fun lecReplayStart(dir: File, lang: Lang) {
+        lecStopAll()
+        if (!lecLoad(dir)) { note("Не удалось открыть лекцию."); return }
+        lecReplay = true
+        lecDst = lang
+        lecSpSrc?.setSelection(langs.indexOf(lecSrc))
+        lecSpDst?.setSelection(langs.indexOf(lang))
+        lecOpenTrans(lang.tag, true)
+        synchronized(lecLock) { lecTr.getOrPut(lang.tag) { ArrayList() } }
+        asrQ.clear(); ttsQ.clear()
+        lecCursor = 0
+        lecLive = true; lecPaused = false
+        lecForeground(true)
+        showLecture()
+        thread { lecReplayProducer() }
+        thread { lecSpeaker() }
+        lecMsgTv?.text = "«$lecTitle» — перевод на язык «${lang.name}»"
+        lecShow(); lecUpdateUi()
+    }
+
+    private fun lecReplayProducer() {
+        val gen = lecGen
+        val srcL = lecSrc
+        val dstL = lecDst
+        var i = 0
+        while (lecLive && gen == lecGen) {
+            val total = synchronized(lecLock) { lecSegs.size }
+            if (i >= total) break
+            while (lecLive && gen == lecGen && ttsQ.size >= 2) Thread.sleep(150)
+            if (!(lecLive && gen == lecGen)) return
+            val sg = synchronized(lecLock) { lecSegs[i] }
+            var tr = getTr(dstL.tag, i)
+            if (tr.isEmpty()) {
+                tr = translateBlocking(sg.text, srcL, dstL) ?: ""
+                if (tr.isEmpty()) { lecSay("Не удалось перевести фразу ${i + 1}"); i++; continue }
+                setTr(dstL.tag, i, tr)
+                lecSaveJson()
+            }
+            ttsQ.offer(Pair(i, tr))
+            lecUpdateUi()
+            i++
+        }
+        while (lecLive && gen == lecGen && (ttsQ.size > 0 || lecSpeaking)) Thread.sleep(200)
+        if (!(lecLive && gen == lecGen)) return
+        synchronized(lecLock) { try { lecTransOut?.flush() } catch (e: Throwable) { } }
+        lecLive = false; lecPaused = true
+        lecForeground(false)
+        lecSaveJson()
+        lecSay("Лекция прослушана до конца. Нажмите 💾, чтобы сохранить текст и аудио перевода в папку.")
+        lecUpdateUi()
+    }
+
+    // ---------- сохранение в выбранную папку ----------
+    private fun lecSaveDialog() {
+        if (lecDir == null || lecSegs.isEmpty()) { note("Пока нечего сохранять: начните лекцию."); return }
+        lecPause()
+        lecSaveJson()
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        col.addView(TextView(this).apply {
+            text = "Название лекции (так будет называться новая папка). Дальше откроется выбор места: там можно выбрать существующую папку или создать новую."
+            textSize = 14f
+        })
+        val et = EditText(this).apply { setText(lecTitle); setSingleLine(true) }
+        col.addView(et)
+        XD(this).setTitle("💾 Сохранить лекцию").setView(col)
+            .setPositiveButton("Выбрать папку…") { _, _ ->
+                val nm = et.text.toString().trim()
+                if (nm.isNotEmpty()) lecTitle = nm
+                lecSaveJson()
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                try { startActivityForResult(i, 5) } catch (e: Exception) { note("Не удалось открыть выбор папки.") }
+            }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun writeWav(os: java.io.OutputStream, pcm: File, rate: Int) {
+        val len = pcm.length()
+        val h = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray()); h.putInt((36 + len).toInt()); h.put("WAVE".toByteArray())
+        h.put("fmt ".toByteArray()); h.putInt(16); h.putShort(1); h.putShort(1); h.putInt(rate); h.putInt(rate * 2)
+        h.putShort(2); h.putShort(16)
+        h.put("data".toByteArray()); h.putInt(len.toInt())
+        os.write(h.array())
+        pcm.inputStream().use { it.copyTo(os) }
+    }
+
+    private fun lecExport(tree: Uri) {
+        val dir = lecDir ?: return
+        lecSay("Сохраняю лекцию в выбранную папку…")
+        thread {
+            try {
+                try {
+                    contentResolver.takePersistableUriPermission(tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                } catch (e: Throwable) { }
+                synchronized(lecLock) {
+                    try { lecOrigOut?.flush() } catch (e: Throwable) { }
+                    try { lecTransOut?.flush() } catch (e: Throwable) { }
+                }
+                lecSaveJson()
+                val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                    tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+                val name = lecTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { lecId }
+                val folder = android.provider.DocumentsContract.createDocument(
+                    contentResolver, parent, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, name)
+                    ?: throw Exception("не удалось создать папку «$name». Выберите другую папку (в корне «Загрузок» Android запрещает запись — создайте внутри неё свою папку)")
+                fun put(mime: String, fname: String, body: (java.io.OutputStream) -> Unit) {
+                    val u = android.provider.DocumentsContract.createDocument(contentResolver, folder, mime, fname)
+                        ?: throw Exception("не удалось создать файл $fname")
+                    val os = contentResolver.openOutputStream(u) ?: throw Exception("не удалось записать $fname")
+                    os.use { body(it) }
+                }
+                val orig = StringBuilder()
+                val trTexts = HashMap<String, StringBuilder>()
+                synchronized(lecLock) {
+                    for (sg in lecSegs) orig.append("[").append(fmtMs(sg.startMs)).append("] ").append(sg.text).append("\n")
+                    for ((tag, list) in lecTr) {
+                        val sb = StringBuilder()
+                        for (i in lecSegs.indices) {
+                            val t = list.getOrNull(i) ?: ""
+                            if (t.isNotEmpty()) sb.append("[").append(fmtMs(lecSegs[i].startMs)).append("] ").append(t).append("\n")
+                        }
+                        if (sb.isNotEmpty()) trTexts[tag] = sb
+                    }
+                }
+                put("text/plain", "original.txt") { it.write(orig.toString().toByteArray()) }
+                val origPcm = File(dir, "orig.pcm")
+                if (origPcm.exists() && origPcm.length() > 0) put("audio/wav", "original.wav") { writeWav(it, origPcm, 16000) }
+                for ((tag, sb) in trTexts) {
+                    put("text/plain", "translation_$tag.txt") { it.write(sb.toString().toByteArray()) }
+                    val pcm = File(dir, "trans_$tag.pcm")
+                    if (pcm.exists() && pcm.length() > 0) {
+                        val rate = synchronized(lecLock) { lecRates[tag] ?: 22050 }
+                        put("audio/wav", "translation_$tag.wav") { writeWav(it, pcm, rate) }
+                    }
+                }
+                put("application/json", "lecture.json") { it.write(File(dir, "lecture.json").readBytes()) }
+                lecSay("Готово: лекция сохранена в папку «$name» (тексты .txt, аудио .wav).")
+            } catch (e: Throwable) {
+                lecSay("Не удалось сохранить: ${e.message}")
+            }
+        }
     }
 
     // ---------------------------------------------------------------- перевод (онлайн: Google → Microsoft Edge)
@@ -817,6 +1668,7 @@ class MainActivity : Activity() {
     private fun show(side: Int, text: String, res: String, a: Lang, b: Lang) {
         if (side == 0) { botText = text; topText = res } else { topText = text; botText = res }
         botTv.text = botText; topTv.text = topText
+        prefs.edit().putString("last_bot", botText).putString("last_top", topText).apply()
         val h = loadHist()
         h.add(0, JSONObject().put("src", a.name).put("dst", b.name).put("text", text).put("tr", res)
             .put("fav", false).put("time", SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())))
@@ -855,6 +1707,7 @@ class MainActivity : Activity() {
     private fun variantInfo(): String = try {
         when (assets.open("variant.txt").bufferedReader().readText().trim()) {
             "full" -> "полная (нейроголоса + офлайн-распознавание)"
+            "noparakeet" -> "без Parakeet (есть Whisper и нейроголоса)"
             "tts" -> "без офлайн-распознавания (только нейроголоса)"
             "none" -> "без sherpa-onnx (нет ни нейроголосов, ни офлайн-распознавания)"
             else -> "неизвестно"
@@ -1075,7 +1928,7 @@ class MainActivity : Activity() {
         if (!installed(GOOGLE) && ask("g", "Нужно приложение Google",
                 "Для распознавания речи нужно приложение «Google». Открыть Google Play? Останется нажать «Установить».",
                 "Да, открыть") { openPlay(GOOGLE) }) return
-        if (asrOk && !whisperReady() && hasNet() && ask("off", "Офлайн-режим",
+        if (engineAvailable(whisperSize()) && !whisperReady() && hasNet() && ask("off", "Офлайн-режим",
                 "Скачать распознавание речи для работы без интернета (модель ${whisperSize()}, около ${whisperMb(whisperSize())} МБ, лучше по Wi-Fi)? Перевод и голоса для выбранных языков скачаются сами.",
                 "Да, скачать") { prepareOffline() }) return
         val neuralOn = prefs.getString("tts", "neural") == "neural" && neural != null
@@ -1100,6 +1953,19 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    // страховка: языки записываются при уходе с экрана и при закрытии приложения
+    private fun saveLangs() {
+        if (!::spSrc.isInitialized || !::spDst.isInitialized) return
+        val a = spSrc.selectedItemPosition.coerceIn(0, langs.size - 1)
+        val b = spDst.selectedItemPosition.coerceIn(0, langs.size - 1)
+        prefs.edit().putInt("lang_src", a).putString("lang_src_tag", langs[a].tag)
+            .putInt("lang_dst", b).putString("lang_dst_tag", langs[b].tag).commit()
+    }
+
+    override fun onPause() { saveLangs(); super.onPause() }
+
+    override fun onStop() { saveLangs(); super.onStop() }
 
     override fun onResume() {
         super.onResume()
@@ -1264,16 +2130,17 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- меню, настройки, история
     private fun menu(anchor: View) {
-        val items = arrayOf("⚙ Настройки и обновления", "Озвучка (голоса)", "История", "Избранное",
-            "Офлайн: состояние и скачивание", "Мастер настройки")
+        val items = arrayOf("🎓 Непрерывный перевод (лекция)", "⚙ Настройки и обновления", "Озвучка (голоса)", "История",
+            "Избранное", "Офлайн: состояние и скачивание", "Мастер настройки")
         XD(this).setTitle("Меню").setItems(items) { _, i ->
             when (i) {
-                0 -> showSettings()
-                1 -> showVoiceDialog()
-                2 -> showHist(false)
-                3 -> showHist(true)
-                4 -> showOffline()
-                5 -> { wizardSeen.clear(); runSetup() }
+                0 -> showLecture()
+                1 -> showSettings()
+                2 -> showVoiceDialog()
+                3 -> showHist(false)
+                4 -> showHist(true)
+                5 -> showOffline()
+                6 -> { wizardSeen.clear(); runSetup() }
             }
         }.show()
     }
@@ -1338,14 +2205,21 @@ class MainActivity : Activity() {
         val a = spSrc.selectedItemPosition; spSrc.setSelection(spDst.selectedItemPosition); spDst.setSelection(a)
     }
 
-    private fun clearAll() { topText = ""; botText = ""; topTv.text = "Собеседник…"; botTv.text = "Нажмите микрофон" }
+    private fun clearAll() {
+        topText = ""; botText = ""; topTv.text = "Собеседник…"; botTv.text = "Нажмите микрофон"
+        prefs.edit().remove("last_bot").remove("last_top").apply()
+    }
 
     private fun copy(s: String) {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("t", s))
         Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() { if (inLecture) lecExit() else super.onBackPressed() }
+
     override fun onDestroy() {
+        try { lecStopAll() } catch (e: Throwable) { }
         try { unregisterReceiver(installReceiver) } catch (e: Exception) { }
         try { neural?.release() } catch (e: Throwable) { }
         try { unbindService(asrConn) } catch (e: Throwable) { }
@@ -1384,7 +2258,7 @@ class XD(private val ctx: Activity) {
         fun dp(v: Int) = (v * dens).toInt()
         val its = items
         val single = checked >= 0
-        val tall = (its != null && its.size > 5) || (message?.length ?: 0) > 260 || body != null
+        val tall = (its != null && its.size > 5) || (message?.length ?: 0) > 260 || body is ScrollView
         val bodyLp = if (tall) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         else LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         val root = LinearLayout(ctx).apply {
