@@ -62,6 +62,21 @@ class PiperImpl : NeuralTts {
         try { tr.stop() } catch (e: Throwable) { }
     }
 
+    private var lastRate = 22050
+
+    override fun synth(text: String, speed: Float): FloatArray {
+        val tt = tts ?: return FloatArray(0)
+        val audio = tt.generate(text = text, sid = 0, speed = speed)
+        lastRate = audio.sampleRate
+        return audio.samples
+    }
+
+    override fun sampleRate(): Int = lastRate
+
+    override fun playSamples(samples: FloatArray) {
+        if (samples.isNotEmpty()) play(samples, lastRate)
+    }
+
     override fun stop() {
         track?.let { try { it.stop() } catch (e: Throwable) { }; try { it.release() } catch (e: Throwable) { } }
         track = null

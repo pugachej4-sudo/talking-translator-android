@@ -18,7 +18,7 @@ import java.nio.ByteOrder
  * Сообщения: 1 — загрузить модель, 2 — распознать файл с аудио, 3 — освободить память.
  */
 class AsrService : Service() {
-    private var engine: OfflineAsr? = null
+    private val engines = HashMap<String, OfflineAsr>()
     private lateinit var worker: HandlerThread
     private lateinit var messenger: Messenger
 
@@ -34,15 +34,17 @@ class AsrService : Service() {
     override fun onBind(intent: Intent?): IBinder? = messenger.binder
 
     override fun onDestroy() {
-        try { engine?.release() } catch (e: Throwable) { }
+        for (e in engines.values) { try { e.release() } catch (x: Throwable) { } }
+        engines.clear()
         worker.quitSafely()
         super.onDestroy()
     }
 
-    private fun engine(): OfflineAsr {
-        engine?.let { return it }
-        val e = Class.forName("com.talk.translator.WhisperImpl").getDeclaredConstructor().newInstance() as OfflineAsr
-        engine = e
+    private fun engine(kind: String): OfflineAsr {
+        engines[kind]?.let { return it }
+        val cls = if (kind == "parakeet") "com.talk.translator.ParakeetImpl" else "com.talk.translator.WhisperImpl"
+        val e = Class.forName(cls).getDeclaredConstructor().newInstance() as OfflineAsr
+        engines[kind] = e
         return e
     }
 
@@ -62,7 +64,10 @@ class AsrService : Service() {
         try {
             when (msg.what) {
                 1 -> {
-                    val ok = engine().load(d.getString("dir") ?: "", d.getString("lang") ?: "", d.getInt("max", 1))
+                    val kind = d.getString("engine") ?: "whisper"
+                    // освобождаем память от другого движка
+                    for ((k, v) in engines) { if (k != kind) { try { v.release() } catch (e: Throwable) { } } }
+                    val ok = engine(kind).load(d.getString("dir") ?: "", d.getString("lang") ?: "", d.getInt("max", 1))
                     reply(msg, "", if (ok) null else "файлы модели не найдены или повреждены (скачайте модель заново)", System.currentTimeMillis() - t0)
                 }
                 2 -> {
@@ -70,11 +75,11 @@ class AsrService : Service() {
                     val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                     val samples = FloatArray(fb.remaining())
                     fb.get(samples)
-                    val text = engine().transcribe(samples, d.getString("lang") ?: "")
+                    val text = engine(d.getString("engine") ?: "whisper").transcribe(samples, d.getString("lang") ?: "")
                     reply(msg, text, null, System.currentTimeMillis() - t0)
                 }
                 3 -> {
-                    try { engine?.release() } catch (e: Throwable) { }
+                    for (v in engines.values) { try { v.release() } catch (e: Throwable) { } }
                     reply(msg, "", null, 0L)
                 }
             }
