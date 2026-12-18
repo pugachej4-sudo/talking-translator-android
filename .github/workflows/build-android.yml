@@ -9,6 +9,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Проверка файлов проекта
+        run: |
+          missing=""
+          for f in MainActivity AsrService LectureKeepService WhisperImpl ParakeetImpl PiperImpl; do
+            if [ ! -f "app/src/main/java/com/talk/translator/$f.kt" ]; then missing="$missing $f.kt"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "Не хватает файлов:$missing"
+            { echo '### Не хватает файлов в папке app/src/main/java/com/talk/translator'; echo ''; echo "$missing"; echo ''; echo 'Загрузите их: https://github.com/pugachej4-sudo/talking-translator-android/upload/main/app/src/main/java/com/talk/translator'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "все файлы проекта на месте"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -38,17 +51,16 @@ jobs:
           xs = [x for x in range(im.width) if L.getpixel((x, my)) > 45]
           ys = [y for y in range(im.height) if L.getpixel((mx, y)) > 45]
           box = (xs[0], ys[0], xs[-1], ys[-1]) if xs and ys else (0, 0, im.width, im.height)
-          side = min(box[2] - box[0], box[3] - box[1])
-          cx = (box[0] + box[2]) // 2
-          cy = (box[1] + box[3]) // 2
-          body = im.crop((cx - side // 2, cy - side // 2, cx - side // 2 + side, cy - side // 2 + side))
+          side = box[2] - box[0]
+          top = min(box[1], max(0, im.height - side))
+          body = im.crop((box[0], top, box[0] + side, top + side))
           def shaped(size, round_shape):
               img = body.resize((size, size), Image.LANCZOS)
               m = Image.new("L", (size, size), 0)
               if round_shape:
                   ImageDraw.Draw(m).ellipse([0, 0, size - 1, size - 1], fill=255)
               else:
-                  ImageDraw.Draw(m).rounded_rectangle([0, 0, size - 1, size - 1], radius=int(size * 0.20), fill=255)
+                  ImageDraw.Draw(m).rounded_rectangle([0, 0, size - 1, size - 1], radius=int(size * 0.22), fill=255)
               out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
               out.paste(img, (0, 0), m)
               return out
@@ -108,7 +120,7 @@ jobs:
       - name: Убрать всё от sherpa-onnx, если не удалось подключить
         if: steps.sherpa.outcome == 'failure'
         run: |
-          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
+          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt app/src/main/java/com/talk/translator/ParakeetImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
 
       - name: Сборка (полная)
@@ -126,15 +138,14 @@ jobs:
           { echo '### Ошибки полной сборки'; echo '```'; grep -E "^e: |What went wrong" build1.log | head -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -E "^e: " build1.log | head -60 || true
 
-      - name: Сборка без офлайн-распознавания (запасной вариант 1)
+      - name: Сборка без Parakeet (запасной вариант 1)
         id: build2
         if: steps.build1.outcome == 'failure'
         continue-on-error: true
         shell: bash
         run: |
-          rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt
-          if [ -d app/src/main/java/com/k2fsa/sherpa/onnx ]; then find app/src/main/java/com/k2fsa/sherpa/onnx -name '*.kt' ! -name Tts.kt -delete; fi
-          echo "tts" > app/src/main/assets/variant.txt
+          rm -f app/src/main/java/com/talk/translator/ParakeetImpl.kt
+          echo "noparakeet" > app/src/main/assets/variant.txt
           gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }} 2>&1 | tee build2.log
 
       - name: Показать ошибки запасного варианта 1
@@ -143,11 +154,28 @@ jobs:
           { echo '### Ошибки запасного варианта 1'; echo '```'; grep -E "^e: |What went wrong" build2.log | head -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -E "^e: " build2.log | head -60 || true
 
-      - name: Сборка без sherpa-onnx (запасной вариант 2)
+      - name: Сборка без офлайн-распознавания (запасной вариант 2)
+        id: build3
         if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
+        continue-on-error: true
         shell: bash
         run: |
-          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt
+          rm -f app/src/main/java/com/talk/translator/WhisperImpl.kt app/src/main/java/com/talk/translator/ParakeetImpl.kt
+          if [ -d app/src/main/java/com/k2fsa/sherpa/onnx ]; then find app/src/main/java/com/k2fsa/sherpa/onnx -name '*.kt' ! -name Tts.kt -delete; fi
+          echo "tts" > app/src/main/assets/variant.txt
+          gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }} 2>&1 | tee build3.log
+
+      - name: Показать ошибки запасного варианта 2
+        if: steps.build3.outcome == 'failure'
+        run: |
+          { echo '### Ошибки запасного варианта 2'; echo '```'; grep -E "^e: |What went wrong" build3.log | head -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: " build3.log | head -60 || true
+
+      - name: Сборка без sherpa-onnx (запасной вариант 3)
+        if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure' && steps.build3.outcome == 'failure'
+        shell: bash
+        run: |
+          rm -f app/src/main/java/com/talk/translator/PiperImpl.kt app/src/main/java/com/talk/translator/WhisperImpl.kt app/src/main/java/com/talk/translator/ParakeetImpl.kt
           rm -rf app/src/main/jniLibs app/src/main/java/com/k2fsa
           echo "none" > app/src/main/assets/variant.txt
           gradle assembleDebug --no-daemon -PverCode=${{ github.run_number }}
